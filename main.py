@@ -5116,6 +5116,392 @@ def _get_premarket_price_for_ai(sym, fallback_close):
         px = float(fallback_close or 0)
     return round(float(px), 4) if px else 0.0
 
+# ═══════════════════════════════════════════════════════════════════════════
+# رصد القمم والقيعان والمناطق (يومي ثانوي / أسبوعي / شهري)  — للرصد فقط
+# يُركَّب تلقائياً بواسطة apply_levels_patch.py فوق الدالة:  def _gather_ai_candidate_brief(sym):
+# لا يغيّر أي قرار دخول أو خروج أو profit lock. يضيف حقل levels_context لكل مرشح
+# في الرسالة المرسلة للذكاء الاصطناعي، وأي خطأ فيه يرجع حالة "unavailable" بدون ما يوقف البوت.
+# يعتمد فقط على: pd, time, _fetch_yfinance_bars, _is_crypto (كلها موجودة في ملفك).
+# ═══════════════════════════════════════════════════════════════════════════
+
+LEVELS_ENABLED            = True
+LEVELS_FETCH_BARS         = 1300   # ~5 سنوات يومي (يكفي للأسبوعي والشهري)
+LEVELS_DAILY_PIVOT_N      = 3      # شمعة مقارنة بـ 3 قبلها و3 بعدها (مثل SATS)
+LEVELS_WEEKLY_PIVOT_N     = 2
+LEVELS_MONTHLY_PIVOT_N    = 2
+LEVELS_DAILY_LOOKBACK     = 252    # القمم/القيعان اليومية من آخر سنة تداول فقط
+LEVELS_ZONE_TOL_PCT       = 0.5    # قمتين/قاعين بينهم أقل من 0.5% = منطقة واحدة
+LEVELS_ZONE_PAD_PCT       = 0.3    # هامش صغير حول المنطقة لاعتبار السعر "داخلها"
+LEVELS_STRONG_TOUCHES     = 3      # منطقة يومية لمسها 3 مرات أو أكثر = قوية
+LEVELS_UNDER_STRONG_PCT   = 1.0    # سقف قوي أقرب من 1% = "تحت سقف قوي مباشرة"
+LEVELS_NEAR_PCT           = 3.0    # أي سقف أقرب من 3% = "قريب"
+LEVELS_SUPPORT_NEAR_PCT   = 1.5    # السعر فوق دعم بأقل من 1.5% = "على دعم"
+LEVELS_BREAKOUT_MAX_PCT   = 3.0    # اختراق حديث: السعر فوق المنطقة بأقل من 3%
+LEVELS_BREAKOUT_LOOKBACK  = 5      # كان تحت المنطقة خلال آخر 5 شموع
+LEVELS_MIN_ROOM_PCT       = 5.0    # أقل مساحة صعود تعتبر "كافية"
+LEVELS_CACHE_TTL_SEC      = 1800
+
+_levels_cache = {}
+_LV_TF_NAME = {1: 'daily_minor', 2: 'weekly', 3: 'monthly'}
+
+
+def _lv_pivots(highs, lows, n):
+    """قمم وقيعان: الشمعة أعلى/أدنى من n شموع على كل جانب."""
+    out = []
+    L = len(highs)
+    for i in range(n, L - n):
+        h, l = highs[i], lows[i]
+        if (all(h > highs[i - j] for j in range(1, n + 1))
+                and all(h > highs[i + j] for j in range(1, n + 1))):
+            out.append(float(h))
+        if (all(l < lows[i - j] for j in range(1, n + 1))
+                and all(l < lows[i + j] for j in range(1, n + 1))):
+            out.append(float(l))
+    return out
+
+
+def _lv_resample(df, freq, is_crypto):
+    """تجميع اليومي إلى أسبوعي (W-FRI) أو شهري (M) → (highs, lows)."""
+    ts = pd.to_datetime(df['timestamp'])
+    ts = ts.dt.tz_convert('UTC' if is_crypto else 'America/New_York').dt.tz_localize(None)
+    tmp = pd.DataFrame({'high': df['high'].values, 'low': df['low'].values},
+                       index=pd.DatetimeIndex(ts))
+    g = tmp.groupby(tmp.index.to_period(freq)).agg({'high': 'max', 'low': 'min'})
+    return g['high'].tolist(), g['low'].tolist()
+
+
+def _lv_build_zones(levels):
+    """levels = [(price, tf_rank, is_daily)] → مناطق: قمتين/قاعين متقاربين يندمجوا في منطقة واحدة."""
+    levels = sorted(levels, key=lambda x: x[0])
+    groups, cur = [], []
+    for lv in levels:
+        if cur and lv[0] <= cur[0][0] * (1.0 + LEVELS_ZONE_TOL_PCT / 100.0):
+            cur.append(lv)
+        else:
+            if cur:
+                groups.append(cur)
+            cur = [lv]
+    if cur:
+        groups.append(cur)
+    zones = []
+    for g in groups:
+        prices = [x[0] for x in g]
+        rank = max(x[1] for x in g)
+        # اللمسات = عدد القمم/القيعان اليومية المنفصلة (الأسبوعي/الشهري غالباً نفس الشمعة اليومية فلا يُعدّ مرتين)
+        touches = max(1, sum(1 for x in g if x[2]))
+        zones.append({
+            'low': min(prices), 'high': max(prices),
+            'rank': rank, 'touches': touches,
+            'strong': bool(rank >= 2 or touches >= LEVELS_STRONG_TOUCHES),
+        })
+    return zones
+
+
+def _lv_zone_out(z, dist):
+    return {
+        'from': round(z['low'], 4), 'to': round(z['high'], 4),
+        'is_zone': bool(z['touches'] >= 2 or z['high'] > z['low']),
+        'distance_pct': round(dist, 2),
+        'strength': _LV_TF_NAME[z['rank']],
+        'touches': int(z['touches']),
+        'strong': bool(z['strong']),
+    }
+
+
+def _levels_load(sym):
+    """يرجع (zones, closes) من الكاش أو يبنيهم من البيانات. None لو البيانات غير كافية."""
+    now = time.time()
+    c = _levels_cache.get(sym)
+    if c and (now - c['ts']) < LEVELS_CACHE_TTL_SEC:
+        return c['zones'], c['closes']
+    df = _fetch_yfinance_bars(sym, n_bars=LEVELS_FETCH_BARS)
+    if df is None or len(df) < 60 or 'timestamp' not in df.columns:
+        return None
+    is_crypto = _is_crypto(sym)
+    dh = pd.to_numeric(df['high'], errors='coerce').tolist()
+    dl = pd.to_numeric(df['low'], errors='coerce').tolist()
+    closes = pd.to_numeric(df['close'], errors='coerce').tolist()
+
+    levels = []
+    lo = max(0, len(dh) - LEVELS_DAILY_LOOKBACK)
+    for p in _lv_pivots(dh[lo:], dl[lo:], LEVELS_DAILY_PIVOT_N):
+        levels.append((p, 1, True))
+    try:
+        wh, wl = _lv_resample(df, 'W-FRI', is_crypto)
+        for p in _lv_pivots(wh, wl, LEVELS_WEEKLY_PIVOT_N):
+            levels.append((p, 2, False))
+    except Exception:
+        pass
+    try:
+        mh, ml = _lv_resample(df, 'M', is_crypto)
+        for p in _lv_pivots(mh, ml, LEVELS_MONTHLY_PIVOT_N):
+            levels.append((p, 3, False))
+    except Exception:
+        pass
+    if not levels:
+        return None
+    zones = _lv_build_zones(levels)
+    _levels_cache[sym] = {'ts': now, 'zones': zones, 'closes': closes[-30:]}
+    return zones, closes[-30:]
+
+
+def _levels_context(sym, price=None):
+    """
+    الحقل الذي يُضاف لكل مرشح في رسالة الذكاء الاصطناعي:
+      nearest_resistance / nearest_support : أقرب سقف/أرضية (من - إلى، البُعد %، القوة، اللمسات)
+      room_to_strong_resistance_pct        : المساحة للصعود حتى أول سقف قوي (None = مفيش سقف قوي فوق)
+      price_state                          : FAR_FROM_RESISTANCE / NEAR_RESISTANCE / DIRECTLY_UNDER_STRONG_RESISTANCE
+      entry_context + priority_hint        : هل السعر على دعم أو مخترق مقاومة والمساحة قدامه كافية
+    """
+    if not LEVELS_ENABLED:
+        return None
+    try:
+        loaded = _levels_load(sym)
+        if not loaded:
+            return {'status': 'unavailable', 'reason': 'insufficient_history'}
+        zones, closes = loaded
+        px = float(price) if (price and float(price) > 0) else float(closes[-1])
+        pad = LEVELS_ZONE_PAD_PCT / 100.0
+        prev_close = closes[-6] if len(closes) >= 6 else closes[0]
+
+        resist, support = [], []
+        for z in zones:
+            if z['low'] * (1 - pad) <= px <= z['high'] * (1 + pad):
+                # السعر داخل المنطقة: نحدد دورها حسب اتجاه الوصول إليها
+                if prev_close >= z['high']:
+                    role = 'support'
+                elif prev_close <= z['low']:
+                    role = 'resistance'
+                else:
+                    role = 'support' if px <= (z['low'] + z['high']) / 2.0 else 'resistance'
+                (support if role == 'support' else resist).append((0.0, z))
+            elif z['low'] > px:
+                resist.append(((z['low'] / px - 1.0) * 100.0, z))
+            else:
+                support.append(((px / z['high'] - 1.0) * 100.0, z))
+        resist.sort(key=lambda x: x[0])
+        support.sort(key=lambda x: x[0])
+
+        n_res = resist[0] if resist else None
+        n_sup = support[0] if support else None
+        strong_res = next((r for r in resist if r[1]['strong']), None)
+        room = round(strong_res[0], 2) if strong_res else None   # None = مفيش سقف قوي فوق
+        any_res_dist = n_res[0] if n_res else None
+
+        # ── حالة السعر بالنسبة للسقف ──
+        if strong_res and strong_res[0] <= LEVELS_UNDER_STRONG_PCT:
+            state = 'DIRECTLY_UNDER_STRONG_RESISTANCE'
+        elif any_res_dist is not None and any_res_dist <= LEVELS_NEAR_PCT:
+            state = 'NEAR_RESISTANCE'
+        else:
+            state = 'FAR_FROM_RESISTANCE'
+
+        # ── على دعم؟ ──
+        on_support, support_quality = False, None
+        if n_sup and n_sup[0] <= LEVELS_SUPPORT_NEAR_PCT:
+            on_support = True
+            support_quality = 'strong' if (n_sup[1]['strong'] or n_sup[1]['touches'] >= 2) else 'weak'
+
+        # ── اختراق حديث لمنطقة والسعر لسه فوقها بقليل؟ ──
+        breakout = False
+        recent = closes[-(LEVELS_BREAKOUT_LOOKBACK + 1):-1]
+        for dist, z in support:
+            if dist > LEVELS_BREAKOUT_MAX_PCT:
+                break
+            if dist > 0 and (z['strong'] or z['touches'] >= 2) and recent \
+                    and min(recent) <= z['high'] * (1 + pad):
+                breakout = True
+                break
+
+        room_ok = (room is None) or (room >= LEVELS_MIN_ROOM_PCT)
+        if state == 'DIRECTLY_UNDER_STRONG_RESISTANCE':
+            ctx, hint = 'BLOCKED_UNDER_STRONG_RESISTANCE', 'LOW'
+        elif breakout and room_ok:
+            ctx, hint = 'BREAKOUT_WITH_ROOM_AHEAD', 'HIGH'
+        elif on_support and room_ok:
+            ctx = 'ON_SUPPORT_WITH_ROOM_AHEAD'
+            hint = 'HIGH' if support_quality == 'strong' else 'MEDIUM'
+        elif breakout:
+            ctx, hint = 'BREAKOUT_BUT_CEILING_CLOSE', 'MEDIUM'
+        elif on_support:
+            ctx, hint = 'ON_SUPPORT_BUT_CEILING_CLOSE', 'MEDIUM'
+        elif state == 'NEAR_RESISTANCE':
+            ctx, hint = 'APPROACHING_RESISTANCE', 'LOW'
+        else:
+            ctx, hint = 'MID_RANGE_NO_CLEAR_LEVEL', 'MEDIUM'
+
+        return {
+            'status': 'ok',
+            'price_used': round(px, 4),
+            'nearest_resistance': _lv_zone_out(n_res[1], n_res[0]) if n_res else None,
+            'nearest_support': _lv_zone_out(n_sup[1], n_sup[0]) if n_sup else None,
+            'next_strong_resistance': _lv_zone_out(strong_res[1], strong_res[0]) if strong_res else None,
+            'room_to_strong_resistance_pct': room,
+            'open_air_above': bool(strong_res is None),
+            'price_state': state,
+            'entry_context': ctx,
+            'priority_hint': hint,
+        }
+    except Exception as e:
+        return {'status': 'unavailable', 'reason': f'error:{str(e)[:60]}'}
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# قواعد الترتيب التي تُحقن في رسالة الذكاء الاصطناعي (إلزامية في الترتيب)
+# ───────────────────────────────────────────────────────────────────────────
+LEVELS_AI_RULES = (
+    "LEVELS-BASED RANKING (MANDATORY - levels_context is computed by the bot from daily/weekly/monthly swing highs and lows, "
+    "and it OVERRIDES any guess of your own about support/resistance):\n"
+    "- Every candidate has levels_context: nearest_resistance / nearest_support / next_strong_resistance "
+    "(price zone from-to, distance_pct, strength = daily_minor|weekly|monthly, touches), room_to_strong_resistance_pct "
+    "(null + open_air_above=true means no strong ceiling above), price_state, entry_context and priority_hint (HIGH|MEDIUM|LOW).\n"
+    "- STEP 1: candidates you VETO for serious negative risk go last, exactly as before. Levels never rescue a vetoed stock.\n"
+    "- STEP 2: order ALL remaining candidates by priority_hint: every HIGH before every MEDIUM, every MEDIUM before every LOW. "
+    "HIGH = sitting on a support zone or just broke a resistance zone with real room ahead. LOW = directly under a strong ceiling or approaching resistance.\n"
+    "- STEP 3: inside the same priority_hint group, order by (a) larger room_to_strong_resistance_pct (open_air_above=true counts as the largest), "
+    "(b) stronger zone (monthly > weekly > daily_minor, then more touches), (c) then the usual catalyst / buying-flow / relative-strength / bot_rank_score order.\n"
+    "- entry_context BLOCKED_UNDER_STRONG_RESISTANCE: never APPROVE. Use DIP_ONLY with max_entry_price taken from nearest_support (its 'to' price) "
+    "when that support is within about 5% below price; otherwise VETO as no-room.\n"
+    "- max_entry_price for DIP_ONLY must come from nearest_support (zone 'to' price, or slightly above it), not from a guess. If nearest_support is null, say so in reason_ar.\n"
+    "- first_target_price: use the 'from' price of next_strong_resistance (or nearest_resistance if no strong one exists). "
+    "If room_to_strong_resistance_pct is below the minimum first target, the setup has no room: do not APPROVE it with RUNNER.\n"
+    "- profit_mode: RUNNER only if open_air_above=true or room_to_strong_resistance_pct >= 8; DEFENSIVE if price_state is DIRECTLY_UNDER_STRONG_RESISTANCE "
+    "or the room is smaller than the minimum first target; BALANCED otherwise.\n"
+    "- If levels_context.status is not 'ok' for a symbol, treat it as MEDIUM and say in reason_ar that levels were unavailable.\n"
+    "- reason_ar must mention the level situation in a few words (e.g. on weekly support, ceiling 7% above).\n\n"
+)
+
+
+def _levels_inject_rules(prompt):
+    """يحقن قواعد الترتيب قبل DECISION RULES. لو لم يجد العلامة يضعها في البداية (لا يفشل أبداً)."""
+    try:
+        if not LEVELS_ENABLED or not isinstance(prompt, str) or 'LEVELS-BASED RANKING' in prompt:
+            return prompt
+        for marker in ("DECISION RULES:", "PROFIT_MODE & TARGET RULES:", "PORTFOLIO HISTORY:"):
+            k = prompt.find(marker)
+            if k >= 0:
+                return prompt[:k] + LEVELS_AI_RULES + prompt[k:]
+        return LEVELS_AI_RULES + prompt
+    except Exception:
+        return prompt
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# مراجعة البوت بعد رد الذكاء الاصطناعي (الحارس): البوت يراجع كل قرار بأرقامه هو
+# ───────────────────────────────────────────────────────────────────────────
+LEVELS_GUARD_ENABLED       = True
+LEVELS_GUARD_SUPPORT_MAX_PCT = 5.0   # أبعد دعم مقبول لحد دخول DIP_ONLY
+LEVELS_RUNNER_MIN_ROOM_PCT = 8.0
+
+
+def _levels_guard_item(item, brief):
+    """
+    يراجع قرار الذكاء الاصطناعي لسهم واحد (بعد _sanitize الأصلي) ويصحح فقط ما يخالف المستويات:
+      1) سقف قوي مباشرة فوق السعر + APPROVE  → DIP_ONLY عند الدعم (أو VETO لو مفيش دعم قريب)
+      2) DIP_ONLY: حد الدخول يُثبَّت على الدعم المحسوب لو الذكاء الاصطناعي حطه بعيداً عنه
+      3) profit_mode: RUNNER فقط لو المساحة كافية، وDEFENSIVE لو تحت سقف أو المساحة أقل من الهدف الأدنى
+      4) الهدف الأول لا يتخطى أول سقف قوي (مع احترام الحد الأدنى للهدف)
+    ويسجل في العنصر: levels_hint / levels_context / levels_room_pct / levels_guard (للترتيب والمراجعة).
+    """
+    lc = brief.get('levels_context') or {}
+    ok = (lc.get('status') == 'ok')
+    item['levels_hint'] = lc.get('priority_hint') if ok else None
+    item['levels_context'] = lc.get('entry_context') if ok else None
+    item['levels_room_pct'] = lc.get('room_to_strong_resistance_pct') if ok else None
+    item['levels_guard'] = []
+    if not (LEVELS_ENABLED and LEVELS_GUARD_ENABLED and ok):
+        return item
+    if item.get('decision') == 'VETO':
+        return item
+
+    notes = []
+    ref = float(item.get('premarket_price') or item.get('ref_close') or 0)
+    atr_pct = float(brief.get('atr_pct') or 0)
+    min_t1_pct = max(AI_MIN_FIRST_TARGET_PCT, AI_MIN_FIRST_TARGET_ATR * atr_pct)
+    sup = lc.get('nearest_support')
+    state = lc.get('price_state')
+    ctx = lc.get('entry_context')
+    room = lc.get('room_to_strong_resistance_pct')
+    open_air = bool(lc.get('open_air_above'))
+
+    def _sup_entry():
+        """حد دخول من الدعم لو الدعم قريب ومنطقي، وإلا None."""
+        if not sup or ref <= 0:
+            return None
+        if float(sup.get('distance_pct') or 0) > LEVELS_GUARD_SUPPORT_MAX_PCT:
+            return None
+        mx = round(float(sup['to']), 4)
+        return mx if (ref * 0.85) <= mx <= (ref * 1.05) else None
+
+    # 1) تحت سقف قوي مباشرة: ممنوع APPROVE
+    if ctx == 'BLOCKED_UNDER_STRONG_RESISTANCE' and item['decision'] == 'APPROVE':
+        mx = _sup_entry()
+        if mx:
+            item['decision'], item['max_entry_price'] = 'DIP_ONLY', mx
+            notes.append('تحت سقف قوي: دخول عند الدعم')
+        else:
+            item['decision'], item['max_entry_price'] = 'VETO', None
+            notes.append('تحت سقف قوي بلا مساحة')
+    # 2) DIP_ONLY: حد الدخول من الدعم المحسوب
+    elif item['decision'] == 'DIP_ONLY':
+        mx = _sup_entry()
+        cur = item.get('max_entry_price')
+        if mx and (cur is None or not (float(sup['from']) * 0.99 <= float(cur) <= float(sup['to']) * 1.01)):
+            item['max_entry_price'] = mx
+            notes.append('حد الدخول من الدعم')
+
+    if item['decision'] == 'VETO':
+        item['profit_mode'] = item.get('profit_mode') or 'DEFENSIVE'
+    else:
+        # 3) نظام الأرباح
+        pm = item.get('profit_mode') or 'BALANCED'
+        if state == 'DIRECTLY_UNDER_STRONG_RESISTANCE' or (room is not None and room < min_t1_pct):
+            if pm != 'DEFENSIVE':
+                pm = 'DEFENSIVE'
+                notes.append('نظام دفاعي: السقف قريب')
+        elif pm == 'RUNNER' and not (open_air or (room is not None and room >= LEVELS_RUNNER_MIN_ROOM_PCT)):
+            pm = 'BALANCED'
+            notes.append('خُفّض من RUNNER: المساحة محدودة')
+        item['profit_mode'] = pm
+
+        # 4) الهدف الأول لا يتخطى أول سقف قوي
+        tgt = item.get('first_target_price')
+        nsr = lc.get('next_strong_resistance') or lc.get('nearest_resistance')
+        if tgt and nsr:
+            base = item.get('max_entry_price') if (item['decision'] == 'DIP_ONLY' and item.get('max_entry_price')) else ref
+            if base and base > 0:
+                floor_t1 = round(base * (1.0 + min_t1_pct / 100.0), 4)
+                new_t = round(max(floor_t1, min(float(tgt), float(nsr['from']))), 4)
+                if new_t < float(tgt) - 1e-9:
+                    item['first_target_price'] = new_t
+                    notes.append('الهدف عند السقف')
+
+    if notes:
+        core = safe_truncate(str(item.get('reason_ar') or ''), 70)
+        item['reason_ar'] = f"{core} | " + "؛ ".join(notes)
+        item['levels_guard'] = notes
+        print(f"   levels-guard {item.get('symbol')}: " + " / ".join(notes))
+    return item
+
+
+def _sanitize_ai_plan_item(raw_item, brief):
+    """غلاف: الدالة الأصلية (أُعيدت تسميتها _sanitize_ai_plan_item_orig) ثم مراجعة المستويات."""
+    item = _sanitize_ai_plan_item_orig(raw_item, brief)
+    try:
+        return _levels_guard_item(item, brief)
+    except Exception as e:
+        print(f"   levels-guard error {brief.get('symbol')}: {str(e)[:80]}")
+        return item
+
+
+def _levels_order_key(x):
+    """ترتيب نهائي يفرضه البوت: المستبعدون آخر القائمة، ثم HIGH ثم MEDIUM ثم LOW، وداخل كل مجموعة ترتيب الذكاء الاصطناعي."""
+    tier = {'HIGH': 0, 'MEDIUM': 1, 'LOW': 2}.get(x.get('levels_hint'), 1)
+    if not (LEVELS_ENABLED and LEVELS_GUARD_ENABLED):
+        tier = 0
+    return (1 if x['decision'] == 'VETO' else 0, tier, x['ai_rank'], x['symbol'])
+
+
 def _gather_ai_candidate_brief(sym):
     w = watchlist.get(sym) or {}
     sa = w.get('superatr')
@@ -5190,6 +5576,7 @@ def _gather_ai_candidate_brief(sym):
         'news_headlines': headlines,
     }
     brief.update(_preclose_info.get(sym) or {})
+    brief['levels_context'] = _levels_context(sym, pre_px if (pre_px and pre_px > 0) else last_close)
     return brief
 def _ai_trade_history():
     out = {'open_trades': [], 'recent_closed_trades': []}
@@ -5265,7 +5652,7 @@ def _build_ai_morning_prompt(briefs, vix_val=None, qqq_trend=0):
         f"MARKET CONTEXT:\n{json.dumps(market_ctx, ensure_ascii=False)}\n\n"
         f"CANDIDATES DATA:\n{json.dumps(briefs, ensure_ascii=False)}"
     )
-    return instructions
+    return _levels_inject_rules(instructions)
 
 def _extract_json_payload(raw_text):
     txt = str(raw_text or "").strip()
@@ -5322,7 +5709,7 @@ def _call_gemini_morning_api(prompt_text):
     except Exception as e:
         return None, f"gemini_parse_exc: {str(e)[:120]}"
 
-def _sanitize_ai_plan_item(raw_item, brief):
+def _sanitize_ai_plan_item_orig(raw_item, brief):
     sym = brief['symbol']
     last_c = float(brief.get('last_close') or 0)
     pre_px = float(brief.get('premarket_price') or last_c or 0)
@@ -5440,7 +5827,7 @@ def run_ai_morning_filter(ready_syms):
         plan[s] = _sanitize_ai_plan_item(raw_item, b)
 
     # إعادة ترقيم الرتب بشكل نظيف متسلسل (1..N) مع إبقاء المستبعدين في الآخر
-    ordered = sorted(plan.values(), key=lambda x: (1 if x['decision'] == 'VETO' else 0, x['ai_rank'], x['symbol']))
+    ordered = sorted(plan.values(), key=_levels_order_key)
     for idx, item in enumerate(ordered, start=1):
         item['ai_rank'] = idx
 
