@@ -1,0 +1,9 @@
+alpaca-py
+pandas
+requests
+feedparser
+nest_asyncio
+yfinance
+finnhub-python
+python-dotenv
+matplotlib
