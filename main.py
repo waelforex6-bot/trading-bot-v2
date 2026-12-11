@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# v019.32: كشف Alpaca الخالص (الربح = Equity − الإيداعات) + جلب أي بيانات ناقصة + عرض كل مراكز Alpaca في أمر 1 + مسارات ملفات ثابتة
+
 # v019.31: قفل لكل صفقة يمنع البيع/التسجيل المزدوج + إلغاء رسالة الدخول المكررة + حذف بقايا الدخول الاحتياطي (مسار 15:55 الملغي)
 # v019.30: توحيد التوقيت (نيويورك) + المشرف يُعرَف تلقائياً ودائماً + Alpaca المرجع الوحيد للأرقام + كشف Alpaca الرسمي (أمر 5 / زر 🏦) مع ملف CSV
 # v019.29-dip-entry  فلتر الذكاء الاصطناعي الصباحي (مرة واحدة 9:00 ص ET) + مؤشر الأداء التفاعلي + تنويع القطاعات
@@ -171,8 +173,18 @@ CRYPTO_LOOKBACK_DAYS = 1825
 ALPACA_BARS_LIMIT = 10000
 ALLOW_IEX_FALLBACK = False
 TP_PCT = 0.04
-DB_NAME = f"trading_agent_memory_{MODE_SUFFIX}.db"
-STATE_FILE = f"daily_pipeline_state_{MODE_SUFFIX}.json"
+try:
+    _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    _BASE_DIR = os.getcwd()
+def _stable_path(fname):
+    """مسار ثابت بجوار السكربت؛ ولو كان الملف القديم موجوداً في مجلد التشغيل فقط نستخدمه (ترحيل آمن)."""
+    p = os.path.join(_BASE_DIR, fname)
+    if os.path.exists(p) or not os.path.exists(fname):
+        return p
+    return os.path.abspath(fname)
+DB_NAME = _stable_path(f"trading_agent_memory_{MODE_SUFFIX}.db")
+STATE_FILE = _stable_path(f"daily_pipeline_state_{MODE_SUFFIX}.json")
 ASSETS_CACHE_FILE = f"alpaca_assets_cache_{MODE_SUFFIX}.json"
 PERF_CHART_FILE = f"perf_dashboard_{MODE_SUFFIX}.png"
 TRADE_ATR_PERIOD = 10
@@ -1986,9 +1998,11 @@ def _build_telegram_status_report():
     lines = [f"📊 <b>{_h(MODE_TAG)} التقرير الفوري (أمر 1)</b>", ""]
     with _trades_lock:
         ot = list(open_trades.items())
-    lines.append(f"📂 <b>الصفقات المفتوحة: {len(ot)}/{_cap_txt()}</b> <i>(الأسعار والأرباح من Alpaca)</i>")
-    _pos_map_r = _alpaca_positions_map() if ot else {}
-    if ot:
+    _pos_map_r = _alpaca_positions_map()
+    _tracked_syms = set(s for s, _ in ot)
+    _untracked = [(s, pm) for s, pm in _pos_map_r.items() if pm['qty'] > 0 and s not in _tracked_syms]
+    lines.append(f"📂 <b>الصفقات المفتوحة: {len(ot) + len(_untracked)}/{_cap_txt()}</b> <i>(الأسعار والأرباح من Alpaca)</i>")
+    if ot or _untracked:
         for sym, t in ot[:25]:
             entry = float(t.get('entry') or 0)
             px = float(t.get('last_price') or t.get('last_bar_close') or entry)
@@ -2011,6 +2025,14 @@ def _build_telegram_status_report():
             )
         if len(ot) > 25:
             lines.append(f"  … و {len(ot) - 25} صفقات أخرى")
+        for sym, pm in _untracked[:25]:
+            _cost = pm['avg'] * pm['qty']
+            _pct = (pm['upl'] / _cost * 100.0) if _cost > 0 else 0.0
+            _em = "🟢" if pm['upl'] >= 0 else "🔴"
+            lines.append(
+                f"  {_em} <b>{_h(sym)}</b> [{_h(_resolve_unified_sector(sym))}]: {_pct:+.2f}% (${pm['upl']:+.2f}) | "
+                f"{pm['avg']:.2f}➔{pm['px']:.2f} | ⚠️ مركز في Alpaca غير محمّل في ذاكرة البوت"
+            )
     else:
         lines.append("  لا توجد صفقات مفتوحة حالياً.")
     lines.append("")
@@ -2598,15 +2620,32 @@ def _perf_lines(title, s):
     ]
     return L
 
+def _alpaca_open_summary():
+    """عدد المراكز المفتوحة والربح العائم من Alpaca مباشرة (None لو تعذّر الجلب)."""
+    try:
+        n, upl = 0, 0.0
+        for p in (trading.get_all_positions() or []):
+            try:
+                if abs(float(getattr(p, 'qty', 0) or 0)) > 0:
+                    n += 1
+                    upl += float(getattr(p, 'unrealized_pl', 0) or 0)
+            except Exception:
+                pass
+        return {'n': n, 'upl': upl}
+    except Exception as e:
+        print(f"   ⚠️ alpaca open summary: {e}")
+        return None
 def build_performance_report():
     conn = sqlite3.connect(DB_NAME, timeout=10)
     try:
         trades = _perf_collect(conn)
         legacy = conn.execute("""SELECT COUNT(*) FROM trades_audit WHERE status='CLOSED'
                                  AND trade_id NOT IN (SELECT trade_id FROM trade_exits WHERE trade_id IS NOT NULL)""").fetchone()[0]
-        n_open = conn.execute("SELECT COUNT(*) FROM trades_audit WHERE status='OPEN'").fetchone()[0]
+        n_open_db = conn.execute("SELECT COUNT(*) FROM trades_audit WHERE status='OPEN'").fetchone()[0]
     finally:
         conn.close()
+    _alp = _alpaca_open_summary()
+    n_open = _alp['n'] if _alp else n_open_db
     closed = [v for v in trades.values() if v['closed']]
     partial = [v for v in trades.values() if not v['closed']]
     today = datetime.now(ET).date()
@@ -2627,7 +2666,12 @@ def build_performance_report():
         for k, v in sorted(g.items(), key=lambda kv: sum(kv[1])):
             L.append(f"   {_h(k)}: {len(v)} صفقة | صافي ${sum(v):+.2f}")
     L.append("")
-    L.append(f"مفتوحة الآن: {n_open}" + (f" | أرباح/خسائر جزئية محققة من مفتوحة: ${sum(x['pnl'] for x in partial):+.2f}" if partial else ""))
+    L.append(f"مفتوحة الآن ({'من Alpaca' if _alp else 'من قاعدة البيانات'}): {n_open}" + (f" | عائم ${_alp['upl']:+.2f}" if _alp else "")
+             + (f" | أرباح/خسائر جزئية محققة من مفتوحة: ${sum(x['pnl'] for x in partial):+.2f}" if partial else ""))
+    if _alp is None:
+        L.append(f"⚠️ تعذّر قراءة مراكز Alpaca الآن — الرقم أعلاه من قاعدة البيانات ({n_open_db})")
+    elif n_open_db != _alp['n']:
+        L.append(f"⚠️ سجلات البوت (قاعدة البيانات) فيها {n_open_db} مفتوحة بينما Alpaca فيها {_alp['n']} — الاعتماد على Alpaca")
     if legacy:
         L.append(f"⚠️ {legacy} صفقة مغلقة قبل تفعيل التسجيل  لا بيانات خروج لها وغير محسوبة أعلاه")
     if s_all['n'] < PERF_MIN_TRADES_RELIABLE:
@@ -2895,44 +2939,85 @@ def _alpaca_fifo_realized(fills):
         'unmatched_qty': unmatched_qty,
     }
 
+def _alpaca_all_activities(max_pages=60):
+    """كل حركات الحساب من Alpaca بدون فلتر نوع (حتى لا يضيع أي نوع غير متوقع)."""
+    out = []
+    token = None
+    for _ in range(max_pages):
+        params = {"direction": "desc", "page_size": 100}
+        if token:
+            params["page_token"] = token
+        page = _alpaca_rest_get("/v2/account/activities", params)
+        if not isinstance(page, list) or not page:
+            break
+        out.extend(page)
+        if len(page) < 100:
+            break
+        token = page[-1].get("id")
+        if not token:
+            break
+    return out
+def _alpaca_try(label, fn, default, errors, retries=3):
+    """يعيد محاولة الجلب من Alpaca؛ لو فشل نهائياً يسجّل الخطأ ليظهر في التليجرام بدل أن يختفي."""
+    last = None
+    for _i in range(retries):
+        try:
+            return fn()
+        except Exception as e:
+            last = e
+            time.sleep(1.0)
+    errors.append(f"{label}: {str(last)[:140]}")
+    return default
+_ACCT_MASK_RE = re.compile(r'\bP[AK][0-9A-Z]{6,}\b')
+def _mask_acct(s):
+    """يخفي رقم الحساب (مثل PA33YWZAB) من أي نص قبل نشره في التليجرام/الملف."""
+    return _ACCT_MASK_RE.sub(lambda m: m.group(0)[:2] + '*' * (len(m.group(0)) - 2), str(s or ''))
+def _fill_signed_amount(f):
+    try:
+        q = float(f.get('qty') or 0)
+        px = float(f.get('price') or 0)
+    except Exception:
+        return 0.0
+    return -q * px if str(f.get('side') or '').lower() == 'buy' else q * px
 def _alpaca_statement_data(force=False):
     with _alpaca_stmt_lock:
         c = _alpaca_stmt_cache
         if (not force) and c['data'] is not None and (time.time() - c['ts']) < ALPACA_STMT_CACHE_SEC:
             return c['data']
     d = {'ok': False, 'errors': [], 'at': datetime.now(ET)}
-    try:
-        d['account'] = _alpaca_rest_get("/v2/account")
-    except Exception as e:
-        d['errors'].append(str(e))
+    d['account'] = _alpaca_try("account", lambda: _alpaca_rest_get("/v2/account"), None, d['errors'])
+    if not d['account']:
         return d
-    try:
-        d['positions'] = _alpaca_rest_get("/v2/positions") or []
-    except Exception as e:
-        d['positions'] = []
-        d['errors'].append(str(e))
-    try:
-        d['fills'] = _alpaca_activities(("FILL",))
-    except Exception as e:
-        d['fills'] = []
-        d['errors'].append(str(e))
-    try:
-        d['cashflows'] = _alpaca_activities(ALPACA_CASHFLOW_TYPES)
-    except Exception as e:
-        d['cashflows'] = []
-        d['errors'].append(str(e))
-    d['income'] = []
-    for typ in ALPACA_INCOME_TYPES:
-        try:
-            d['income'].extend(_alpaca_activities((typ,), max_pages=20))
-        except Exception:
-            pass
-    d['history'] = None
-    try:
-        d['history'] = _alpaca_rest_get("/v2/account/portfolio/history", {"period": "1A", "timeframe": "1D"})
-    except Exception as e:
-        d['errors'].append(str(e))
-
+    d['positions'] = _alpaca_try("positions", lambda: _alpaca_rest_get("/v2/positions") or [], [], d['errors'])
+    d['open_orders'] = _alpaca_try(
+        "orders", lambda: _alpaca_rest_get("/v2/orders", {"status": "open", "limit": 500, "direction": "desc"}) or [],
+        [], d['errors'])
+    acts = _alpaca_try("activities", _alpaca_all_activities, [], d['errors'])
+    if not acts:
+        # احتياطي: الجلب القديم حسب النوع
+        for _grp, _mp in (((("FILL",)), 60), (ALPACA_CASHFLOW_TYPES, 60), (ALPACA_INCOME_TYPES, 20)):
+            acts.extend(_alpaca_try("activities" + "/".join(_grp), lambda g=_grp, m=_mp: _alpaca_activities(g, max_pages=m), [], d['errors']))
+    seen, uniq = set(), []
+    for a in acts:
+        k = a.get('id')
+        if k and k in seen:
+            continue
+        if k:
+            seen.add(k)
+        uniq.append(a)
+    acts = uniq
+    d['all_acts'] = acts
+    d['acts_truncated'] = len(acts) >= 6000
+    def _typ(a):
+        return str(a.get('activity_type') or '')
+    d['fills'] = [a for a in acts if _typ(a) == 'FILL']
+    d['cashflows'] = [a for a in acts if _typ(a) in ALPACA_CASHFLOW_TYPES]
+    d['income'] = [a for a in acts if _typ(a).startswith('DIV') or _typ(a) in ('INT', 'FEE')]
+    _known = set(id(a) for a in d['fills'] + d['cashflows'] + d['income'])
+    d['other_acts'] = [a for a in acts if id(a) not in _known]
+    d['history'] = _alpaca_try(
+        "history", lambda: _alpaca_rest_get("/v2/account/portfolio/history", {"period": "1A", "timeframe": "1D"}),
+        None, d['errors'], retries=2)
     acct = d['account'] or {}
     def _f(k):
         try:
@@ -2944,6 +3029,7 @@ def _alpaca_statement_data(force=False):
     d['cash'] = _f('cash')
     d['buying_power'] = _f('buying_power')
     d['long_mv'] = _f('long_market_value')
+    d['short_mv'] = _f('short_market_value')
     d['unrealized'] = 0.0
     for p in d['positions']:
         try:
@@ -2961,35 +3047,48 @@ def _alpaca_statement_data(force=False):
     d['dividends'] = sum(_act_amount(a) for a in d['income'] if str(a.get('activity_type', '')).startswith('DIV'))
     d['interest'] = sum(_act_amount(a) for a in d['income'] if str(a.get('activity_type', '')) == 'INT')
     d['fees'] = sum(_act_amount(a) for a in d['income'] if str(a.get('activity_type', '')) == 'FEE')
-
-    # الربح/الخسارة الرسمي منذ بداية تاريخ المحفظة المتاح (حتى 12 شهراً) بدون الإيداعات/السحوبات
+    d['fills_total'] = sum(_fill_signed_amount(f) for f in d['fills'])
+    d['income_total'] = sum(_act_amount(a) for a in d['income'])
+    d['other_total'] = sum(_act_amount(a) for a in d['other_acts'])
+    # ─── الربح/الخسارة الكلي = Equity − صافي الإيداعات (طرح بسيط يمكن مراجعته) ───
     d['start_date'] = None
     d['start_equity'] = 0.0
+    d['flows_after_start'] = 0.0
     d['official_pnl'] = None
     d['official_pct'] = None
-    h = d['history'] or {}
-    try:
-        ts_list = h.get('timestamp') or []
-        eq_list = h.get('equity') or []
-        for ts_v, eq_v in zip(ts_list, eq_list):
-            if eq_v is not None and float(eq_v) > 0:
-                d['start_date'] = datetime.fromtimestamp(int(ts_v), ET).date()
-                d['start_equity'] = float(eq_v)
-                break
-    except Exception:
-        pass
-    if d['start_date'] is not None and d['equity'] > 0:
-        flows_after = sum(a for (fd, a) in flows if fd > d['start_date'])
-        base = d['start_equity'] + max(0.0, flows_after)
-        d['flows_after_start'] = flows_after
-        d['official_pnl'] = d['equity'] - d['start_equity'] - flows_after
-        d['official_pct'] = (d['official_pnl'] / base * 100.0) if base > 0 else None
+    d['pnl_basis'] = None
+    if flows and d['equity'] > 0:
+        d['start_date'] = min(fd for fd, _ in flows)
+        d['start_equity'] = d['net_flows_all']
+        d['official_pnl'] = d['equity'] - d['net_flows_all']
+        d['official_pct'] = (d['official_pnl'] / d['net_flows_all'] * 100.0) if d['net_flows_all'] > 0 else None
+        d['pnl_basis'] = 'flows'
+    else:
+        # لا إيداعات مسجلة: نرجع لسجل المحفظة (تقريبي)
+        try:
+            h = d['history'] or {}
+            for ts_v, eq_v in zip(h.get('timestamp') or [], h.get('equity') or []):
+                if eq_v is not None and float(eq_v) > 0:
+                    d['start_date'] = datetime.fromtimestamp(int(ts_v), ET).date()
+                    d['start_equity'] = float(eq_v)
+                    break
+            if d['start_date'] is not None and d['equity'] > 0:
+                d['official_pnl'] = d['equity'] - d['start_equity']
+                d['official_pct'] = (d['official_pnl'] / d['start_equity'] * 100.0) if d['start_equity'] > 0 else None
+                d['pnl_basis'] = 'history'
+        except Exception:
+            pass
+    # ─── مطابقة الأرقام ببعضها (تكشف أي نقص في البيانات) ───
+    d['cash_expected'] = d['net_flows_all'] + d['fills_total'] + d['income_total'] + d['other_total']
+    d['cash_diff'] = d['cash'] - d['cash_expected']
+    d['cash_ok'] = abs(d['cash_diff']) <= max(0.05, 0.01 * len(d['fills']))
+    d['equity_diff'] = d['equity'] - (d['cash'] + d['long_mv'] + d['short_mv'])
+    d['equity_ok'] = abs(d['equity_diff']) <= 0.05
     d['ok'] = True
     with _alpaca_stmt_lock:
         _alpaca_stmt_cache['ts'] = time.time()
         _alpaca_stmt_cache['data'] = d
     return d
-
 def _alpaca_cashflows_list():
     """[(تاريخ, مبلغ)] للإيداعات (+) والسحوبات (-) من Alpaca  لاستبعادها من العائد وأقصى هبوط."""
     try:
@@ -3007,13 +3106,12 @@ def _alpaca_official_line():
         pnl_txt = ""
         if d.get('official_pnl') is not None:
             pct = d.get('official_pct')
-            pct_txt = f" ({pct:+.2f}%)" if pct is not None else ""
-            pnl_txt = f" | ربح/خسارة منذ {d['start_date']}: <b>${d['official_pnl']:+,.2f}{pct_txt}</b>"
+            pct_txt = f" ({pct:+.3f}%)" if pct is not None else ""
+            pnl_txt = f" | ربح/خسارة كلي: <b>${d['official_pnl']:+,.2f}{pct_txt}</b>"
         return (f"🏦 <b>Alpaca الرسمي:</b> ${d['equity']:,.2f}{pnl_txt} | "
-                f"محقق ${d['fifo']['total']:+,.2f} | عائم ${d['unrealized']:+,.2f} (أمر 5 للكشف)")
+                f"عائم ${d['unrealized']:+,.2f} (أمر 5 للكشف)")
     except Exception:
         return "🏦 <b>Alpaca الرسمي:</b> تعذّر السحب الآن"
-
 def _alpaca_official_block_lines():
     """كتلة الأرقام الرسمية في التقرير الفوري (أمر 1)."""
     d = _alpaca_statement_data()
@@ -3024,12 +3122,13 @@ def _alpaca_official_block_lines():
     L.append(f"   قيمة الحساب ${d['equity']:,.2f} | كاش ${d['cash']:,.2f} | قيمة المراكز ${d['long_mv']:,.2f}")
     if d.get('official_pnl') is not None:
         pct = d.get('official_pct')
-        L.append(f"   ربح/خسارة منذ {d['start_date']} (بدون الإيداعات/السحوبات): <b>${d['official_pnl']:+,.2f}</b>"
-                 + (f" ({pct:+.2f}%)" if pct is not None else ""))
-    L.append(f"   محقق (من تنفيذات Alpaca FIFO): ${fifo['total']:+,.2f} | عائم (مراكز Alpaca): ${d['unrealized']:+,.2f}")
+        L.append(f"   ربح/خسارة كلي (Equity − الإيداعات ${d['net_flows_all']:,.2f}): <b>${d['official_pnl']:+,.2f}</b>"
+                 + (f" ({pct:+.3f}%)" if pct is not None else ""))
+    L.append(f"   عائم (مراكز Alpaca): ${d['unrealized']:+,.2f} | محقق (من تنفيذات Alpaca FIFO): ${fifo['total']:+,.2f}")
     L.append(f"   عمليات بيع: {fifo['n']} (✅ {fifo['wins']} / ❌ {fifo['losses']})")
+    if not d.get('cash_ok', True):
+        L.append(f"   ⚠️ الكاش لا يطابق الحركات (فرق ${d['cash_diff']:+,.2f}) — راجع أمر 5")
     return L
-
 def build_alpaca_statement_text(d):
     if not d.get('ok'):
         return ("🏦 <b>كشف Alpaca الرسمي</b>\n⚠️ تعذّر الاتصال بـ Alpaca الآن: "
@@ -3041,6 +3140,10 @@ def build_alpaca_statement_text(d):
     L = [
         f"🏦 <b>كشف حساب Alpaca الرسمي  {_h(MODE_TAG)}</b>",
         f"🕒 {d['at'].strftime('%Y-%m-%d %H:%M ET')} | الحساب {_h(num_masked)} | الحالة {_h(acct.get('status') or '-')} | {_h(acct.get('currency') or 'USD')}",
+    ]
+    if not IS_LIVE:
+        L.append("⚠️ <b>حساب تجريبي (Paper)</b> — لا أموال حقيقية")
+    L += [
         "",
         "<b>💰 الحساب الآن</b>",
         f"   قيمة الحساب (Equity): <b>${d['equity']:,.2f}</b>",
@@ -3048,24 +3151,28 @@ def build_alpaca_statement_text(d):
         f"   قيمة المراكز المفتوحة: ${d['long_mv']:,.2f}",
         f"   تغيّر اليوم (Equity مقابل إغلاق أمس): ${d['equity'] - d['last_equity']:+,.2f}",
         "",
-        "<b>📈 الأداء</b>",
+        "<b>📊 الأداء (كل الأرقام من Alpaca)</b>",
     ]
     if d.get('official_pnl') is not None:
         pct = d.get('official_pct')
-        L.append(f"   ربح/خسارة منذ {d['start_date']}: <b>${d['official_pnl']:+,.2f}</b>"
-                 + (f" ({pct:+.2f}%)" if pct is not None else ""))
-        L.append(f"   (قيمة البداية ${d['start_equity']:,.2f} | إيداعات/سحوبات بعدها ${d.get('flows_after_start', 0.0):+,.2f}  مستبعدة من الربح)")
+        if d.get('pnl_basis') == 'flows':
+            L.append(f"   صافي الإيداعات − السحوبات: ${d['net_flows_all']:,.2f} (منذ {d['start_date']})")
+            L.append(f"   <b>الربح/الخسارة الكلي = Equity − الإيداعات: ${d['official_pnl']:+,.2f}</b>"
+                     + (f" ({pct:+.3f}%)" if pct is not None else ""))
+        else:
+            L.append(f"   ⚠️ لا توجد إيداعات مسجلة — تقدير من سجل المحفظة منذ {d['start_date']} (بداية ${d['start_equity']:,.2f})")
+            L.append(f"   <b>الربح/الخسارة التقريبي: ${d['official_pnl']:+,.2f}</b>"
+                     + (f" ({pct:+.3f}%)" if pct is not None else ""))
+        L.append(f"   ├ عائم (المراكز المفتوحة): ${d['unrealized']:+,.2f}")
+        L.append(f"   └ محقق + رسوم/توزيعات (الباقي): ${d['official_pnl'] - d['unrealized']:+,.2f}")
     else:
-        L.append("   ربح/خسارة الفترة: تاريخ المحفظة غير متاح من Alpaca الآن")
+        L.append("   الربح/الخسارة: لا إيداعات ولا سجل محفظة متاح من Alpaca الآن")
     pf = (fifo['gross_win'] / fifo['gross_loss']) if fifo['gross_loss'] > 0 else None
-    L.append(f"   المحقق (من تنفيذات Alpaca بطريقة FIFO): <b>${fifo['total']:+,.2f}</b>")
+    L.append(f"   تفصيل: محقق FIFO ${fifo['total']:+,.2f} | رسوم ${d['fees']:+,.2f} | توزيعات ${d['dividends']:+,.2f} | فوائد ${d['interest']:+,.2f}")
     L.append(f"   عمليات بيع: {fifo['n']} | ✅ {fifo['wins']} | ❌ {fifo['losses']}"
              + (f" | معامل الربح {pf:.2f}" if pf is not None else ""))
-    L.append(f"   العائم (المراكز المفتوحة في Alpaca): ${d['unrealized']:+,.2f}")
-    L.append(f"   توزيعات ${d['dividends']:+,.2f} | فوائد ${d['interest']:+,.2f} | رسوم ${d['fees']:+,.2f}")
-    L.append(f"   صافي كل الإيداعات/السحوبات: ${d['net_flows_all']:+,.2f}")
     if fifo['unmatched_qty'] > 1e-6:
-        L.append(f"   ⚠️ كمية مباعة بدون شراء مسجل في التنفيذات ({fifo['unmatched_qty']:.4f} سهم)  غير محسوبة في المحقق")
+        L.append(f"   ⚠️ كمية مباعة بدون شراء مسجل في التنفيذات ({fifo['unmatched_qty']:.4f} سهم) — غير محسوبة في المحقق")
     L.append("")
     pos = d.get('positions') or []
     L.append(f"<b>📂 المراكز المفتوحة في Alpaca: {len(pos)}</b>")
@@ -3075,63 +3182,126 @@ def build_alpaca_statement_text(d):
             uplpc = float(p.get('unrealized_plpc') or 0) * 100.0
             em = "🟢" if upl >= 0 else "🔴"
             L.append(f"   {em} <b>{_h(p.get('symbol'))}</b>: {float(p.get('qty') or 0):g} @ {float(p.get('avg_entry_price') or 0):.2f} ➜ "
-                     f"{float(p.get('current_price') or 0):.2f} | ${upl:+,.2f} ({uplpc:+.2f}%)")
+                     f"{float(p.get('current_price') or 0):.2f} | قيمة ${float(p.get('market_value') or 0):,.2f} | ${upl:+,.2f} ({uplpc:+.2f}%)")
         except Exception:
             pass
     if len(pos) > 25:
-        L.append(f"   … و {len(pos) - 25} مراكز أخرى")
+        L.append(f"   … و {len(pos) - 25} مركز آخر")
+    oo = d.get('open_orders') or []
+    if oo:
+        L.append("")
+        L.append(f"<b>🧾 أوامر مفتوحة في Alpaca: {len(oo)}</b>")
+        for o in oo[:10]:
+            try:
+                side_ar = "شراء" if str(o.get('side') or '').lower() == 'buy' else "بيع"
+                q = o.get('qty') or (("$" + str(o.get('notional'))) if o.get('notional') else "-")
+                lp = f" @ {float(o['limit_price']):.2f}" if o.get('limit_price') else ""
+                L.append(f"   {side_ar} <b>{_h(o.get('symbol'))}</b> {_h(o.get('type'))} {_h(q)}{lp} | {_h(o.get('status'))}")
+            except Exception:
+                pass
+        if len(oo) > 10:
+            L.append(f"   … و {len(oo) - 10} أمر آخر")
     L.append("")
     fills = sorted(d.get('fills') or [], key=lambda a: str(a.get('transaction_time') or ''), reverse=True)
-    L.append(f"<b>🧾 آخر التنفيذات الفعلية ({min(10, len(fills))} من {len(fills)})</b>")
+    L.append(f"<b>🔄 آخر التنفيذات الفعلية ({min(10, len(fills))} من {len(fills)})</b>")
     for f in fills[:10]:
         dt = _act_dt_et(f)
         side = str(f.get('side') or '').lower()
         side_ar = "شراء" if side == 'buy' else "بيع"
         try:
             L.append(f"   {dt.strftime('%m-%d %H:%M') if dt else '-'} | {side_ar} <b>{_h(f.get('symbol'))}</b> "
-                     f"{float(f.get('qty') or 0):g} @ {float(f.get('price') or 0):.4f}")
+                     f"{float(f.get('qty') or 0):g} @ {float(f.get('price') or 0):.4f} (${abs(_fill_signed_amount(f)):,.2f})")
         except Exception:
             pass
     L.append("")
-    L.append("<i>كل الأرقام أعلاه مسحوبة مباشرة من Alpaca API وليست من حسابات البوت. ملف CSV المرفق فيه كل التنفيذات "
-             "والإيداعات/السحوبات. المستند القانوني الرسمي للمستثمر: الكشوفات الشهرية وتأكيدات التداول من لوحة Alpaca (Documents).</i>")
+    L.append("<b>🔍 مطابقة الأرقام</b>")
+    L.append(f"   الكاش الفعلي ${d['cash']:,.2f} مقابل المتوقع من الحركات ${d['cash_expected']:,.2f} ← "
+             + ("✅ مطابق" if d['cash_ok'] else f"⚠️ فرق ${d['cash_diff']:+,.2f}"))
+    L.append(f"   Equity = كاش + المراكز ← " + ("✅ مطابق" if d['equity_ok'] else f"⚠️ فرق ${d['equity_diff']:+,.2f}"))
+    if d.get('other_acts'):
+        cnt = Counter(str(a.get('activity_type') or '?') for a in d['other_acts'])
+        L.append("   ℹ️ أنواع حركات أخرى من Alpaca: " + _h(", ".join(f"{k}×{v}" for k, v in cnt.items())) + f" (${d['other_total']:+,.2f})")
+    if d.get('acts_truncated'):
+        L.append("   ⚠️ عدد الحركات كبير جداً وقد يكون السجل مقطوعاً — راجع لوحة Alpaca")
+    L.append("")
+    L.append("<i>كل الأرقام أعلاه مسحوبة مباشرة من Alpaca API وليست من حسابات البوت؛ الربح الكلي طرح بسيط (Equity − الإيداعات). "
+             "ملف CSV المرفق فيه كل الحركات والمراكز والأوامر. المستند القانوني الرسمي: الكشوف الشهرية وتأكيدات التداول من لوحة Alpaca (Documents).</i>")
     if d.get('errors'):
-        L.append("⚠️ " + _h("; ".join(d['errors'])[:200]))
+        L.append("⚠️ بيانات لم تُجلب من Alpaca: " + _h("; ".join(d['errors'])[:250]))
     return "\n".join(L)
-
 def _write_alpaca_statement_csv(d, path=ALPACA_STMT_CSV_FILE):
     import csv as _csv_mod
+    acct = d.get('account') or {}
+    acts = d.get('all_acts') or []
     rows = []
-    for f in d.get('fills') or []:
-        dt = _act_dt_et(f)
-        try:
-            q = float(f.get('qty') or 0)
-            px = float(f.get('price') or 0)
-        except Exception:
-            q, px = 0.0, 0.0
-        side = str(f.get('side') or '').lower()
-        amt = (-q * px) if side == 'buy' else (q * px)
-        rows.append([dt.strftime('%Y-%m-%d %H:%M:%S') if dt else '', 'FILL', f.get('symbol') or '', side,
-                     f"{q:g}", f"{px:.4f}", f"{amt:.2f}", f.get('order_id') or '', f.get('id') or ''])
-    for a in (d.get('cashflows') or []) + (d.get('income') or []):
+    for a in acts:
+        t = str(a.get('activity_type') or '')
         dt = _act_dt_et(a)
-        rows.append([dt.strftime('%Y-%m-%d') if dt else '', a.get('activity_type') or '', a.get('symbol') or '', '',
-                     str(a.get('qty') or ''), str(a.get('per_share_amount') or ''), f"{_act_amount(a):.2f}",
-                     a.get('description') or '', a.get('id') or ''])
+        if t == 'FILL':
+            try:
+                q = float(a.get('qty') or 0)
+                px = float(a.get('price') or 0)
+            except Exception:
+                q, px = 0.0, 0.0
+            rows.append([dt.strftime('%Y-%m-%d %H:%M:%S') if dt else '', 'FILL', a.get('symbol') or '',
+                         str(a.get('side') or '').lower(), f"{q:g}", f"{px:.4f}", f"{_fill_signed_amount(a):.2f}",
+                         a.get('order_id') or '', a.get('id') or ''])
+        else:
+            rows.append([dt.strftime('%Y-%m-%d') if dt else '', t, a.get('symbol') or '', '',
+                         str(a.get('qty') or ''), str(a.get('per_share_amount') or ''), f"{_act_amount(a):.2f}",
+                         _mask_acct(a.get('description')), a.get('id') or ''])
     rows.sort(key=lambda r: r[0])
+    pos = d.get('positions') or []
+    oo = d.get('open_orders') or []
     with open(path, "w", newline="", encoding="utf-8-sig") as fh:
         w = _csv_mod.writer(fh)
-        w.writerow(["datetime_et", "type", "symbol", "side", "qty", "price", "amount_usd", "order_id_or_desc", "activity_id"])
+        W = w.writerow
+        W(["# SECTION", "SOURCE"])
+        W(["source", f"Alpaca API ({'LIVE' if IS_LIVE else 'PAPER'})", d['at'].strftime('%Y-%m-%d %H:%M ET')])
+        W(["note", "All numbers come from Alpaca API. pnl_total = equity - net_deposits (simple subtraction)."])
+        W([])
+        W(["# SECTION", "ACCOUNT"])
+        for k in ("status", "currency", "equity", "last_equity", "cash", "long_market_value", "buying_power"):
+            W([k, acct.get(k, '')])
+        W([])
+        W(["# SECTION", "OPEN_POSITIONS", f"count={len(pos)}"])
+        W(["symbol", "side", "qty", "avg_entry_price", "current_price", "cost_basis", "market_value",
+           "unrealized_pl", "unrealized_pl_pct"])
+        for p in pos:
+            W([p.get('symbol', ''), p.get('side', ''), p.get('qty', ''), p.get('avg_entry_price', ''),
+               p.get('current_price', ''), p.get('cost_basis', ''), p.get('market_value', ''),
+               p.get('unrealized_pl', ''), f"{float(p.get('unrealized_plpc') or 0) * 100:.2f}"])
+        W([])
+        W(["# SECTION", "OPEN_ORDERS", f"count={len(oo)}"])
+        W(["symbol", "side", "type", "qty", "notional", "limit_price", "status", "submitted_at", "order_id"])
+        for o in oo:
+            W([o.get('symbol', ''), o.get('side', ''), o.get('type', ''), o.get('qty', ''), o.get('notional', ''),
+               o.get('limit_price', ''), o.get('status', ''), o.get('submitted_at', ''), o.get('id', '')])
+        W([])
+        W(["# SECTION", "ACTIVITIES", f"count={len(rows)}"])
+        W(["datetime_et", "type", "symbol", "side", "qty", "price", "amount_usd", "order_id_or_desc", "activity_id"])
         w.writerows(rows)
-        w.writerow([])
-        w.writerow(["# source", f"Alpaca API ({'LIVE' if IS_LIVE else 'PAPER'})", d['at'].strftime('%Y-%m-%d %H:%M ET')])
-        w.writerow(["# equity", f"{d.get('equity', 0):.2f}"])
-        w.writerow(["# realized_fifo", f"{d['fifo']['total']:.2f}"])
-        w.writerow(["# unrealized", f"{d.get('unrealized', 0):.2f}"])
+        W([])
+        W(["# SECTION", "SUMMARY"])
+        W(["net_deposits", f"{d['net_flows_all']:.2f}"])
+        W(["equity", f"{d['equity']:.2f}"])
         if d.get('official_pnl') is not None:
-            w.writerow(["# pnl_since", str(d['start_date']), f"{d['official_pnl']:.2f}"])
+            W(["pnl_total (equity - net_deposits)", f"{d['official_pnl']:.2f}", d.get('pnl_basis') or ''])
+            if d.get('official_pct') is not None:
+                W(["pnl_pct", f"{d['official_pct']:.4f}"])
+        W(["unrealized_pl (sum of positions)", f"{d['unrealized']:.2f}"])
+        W(["realized_fifo (from Alpaca fills)", f"{d['fifo']['total']:.2f}"])
+        W(["fees_dividends_interest", f"{d['income_total']:.2f}"])
+        W(["other_activity_types", f"count={len(d.get('other_acts') or [])}", f"{d['other_total']:.2f}"])
+        W([])
+        W(["# SECTION", "RECONCILIATION"])
+        W(["cash_actual", f"{d['cash']:.2f}"])
+        W(["cash_expected (deposits + fills + fees/div/int + other)", f"{d['cash_expected']:.2f}"])
+        W(["cash_diff", f"{d['cash_diff']:.2f}", "OK" if d['cash_ok'] else "CHECK"])
+        W(["equity - (cash + market_value)", f"{d['equity_diff']:.2f}", "OK" if d['equity_ok'] else "CHECK"])
+        for e in (d.get('errors') or []):
+            W(["fetch_error", _mask_acct(e)])
     return path
-
 def _send_telegram_document(file_path, caption="", parse_mode="HTML", disable_notification=True):
     if not SIGNAL_CARD_ENABLED or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False
@@ -3161,7 +3331,7 @@ def send_alpaca_statement():
         if d.get('ok'):
             p = _write_alpaca_statement_csv(d)
             _send_telegram_document(
-                p, caption=f"🧾 كشف Alpaca الكامل (كل التنفيذات والإيداعات/السحوبات)  {_h(MODE_TAG)}"
+                p, caption=f"🧾 كشف Alpaca الكامل (الحركات + المراكز + الأوامر + المطابقة)  {_h(MODE_TAG)}"
             )
     except Exception as e:
         print(f"   ⚠️ alpaca statement: {e}")
@@ -3169,8 +3339,6 @@ def send_alpaca_statement():
             send_telegram(f"⚠️ تعذّر إعداد كشف Alpaca: {_h(str(e)[:200])}", disable_notification=True)
         except Exception:
             pass
-
-
 def _bot_gauge_from(closed_items, open_items):
     """قوة البوت: صافي الربح الموزون بالدولار من آخر 20 صفقة مغلقة + المفتوحة (-1 ضعيف جداً .. +1 قوي جداً).
     score = (إجمالي الأرباح − إجمالي الخسائر) / (الأرباح + الخسائر)  لا يخدعه كثرة الرابحات الصغيرة."""
@@ -9887,6 +10055,44 @@ def _load_origin(raw):
     try: return json.loads(raw) if raw else {}
     except Exception: return {}
 
+def _ensure_positions_tracked(retries=3, wait=15):
+    """يتأكد أن كل مركز مفتوح في Alpaca محمّل في open_trades بعد التشغيل/التحديث،
+    ويعيد المزامنة تلقائياً، ثم ينبّه في التليجرام لو بقي شيء ناقصاً."""
+    missing = []
+    for i in range(retries):
+        pm = _alpaca_positions_map()
+        with _trades_lock:
+            tracked = set(open_trades.keys())
+        missing = [s for s, v in pm.items() if v['qty'] > 0 and s not in tracked]
+        if not missing:
+            break
+        print(f"   ⚠️ مراكز في Alpaca غير محمّلة ({', '.join(missing)}) ➔ إعادة مزامنة {i + 1}/{retries}")
+        sync_open_trades_from_alpaca()
+        if i < retries - 1:
+            time.sleep(wait)
+    pm = _alpaca_positions_map()
+    with _trades_lock:
+        tracked = set(open_trades.keys())
+    missing = [s for s, v in pm.items() if v['qty'] > 0 and s not in tracked]
+    db_open = -1
+    try:
+        conn = sqlite3.connect(DB_NAME, timeout=10)
+        try:
+            db_open = conn.execute("SELECT COUNT(*) FROM trades_audit WHERE status='OPEN'").fetchone()[0]
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    print(f"   🗄️ DB={DB_NAME} | صفقات OPEN في القاعدة={db_open} | مراكز Alpaca={len(pm)} | محمّلة في البوت={len(tracked)}")
+    try:
+        if missing:
+            send_telegram("⚠️ <b>مراكز في Alpaca غير محمّلة في ذاكرة البوت بعد التشغيل:</b> "
+                          + _h(", ".join(missing)) + "\nتظهر في أمر 1 من بيانات Alpaca مباشرة.", disable_notification=True)
+        elif pm and db_open == 0:
+            send_telegram("ℹ️ مراكز Alpaca محمّلة لكن قاعدة البيانات خالية من سجلاتها (تفاصيل الدخول/الوقف قد تكون مفقودة). "
+                          f"مسار القاعدة: {_h(DB_NAME)}", disable_notification=True)
+    except Exception:
+        pass
 def sync_open_trades_from_alpaca():
     try:
         positions = trading.get_all_positions()
@@ -11087,6 +11293,8 @@ def main():
     _load_prev_cycle_from_db()
     _load_daily_state()
     sync_open_trades_from_alpaca()
+    try: _ensure_positions_tracked()
+    except Exception as e: print(f"   ⚠️ ensure positions: {e}")
     load_indicators_from_trades()
     try: _backfill_open_trade_atr()
     except Exception as e: print(f"   ⚠️ backfill ATR: {e}")
