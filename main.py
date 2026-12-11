@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# v019.33: مسار "امتصاص الصدمة" (إضافة فقط) — الإشارة الأصلية على الشمعة 1 ➔ الشمعة 2 تُغلق حمراء ➔ تتولّد إشارة امتصاص على الشمعة 2 ➔ الدخول في الشمعة 3.
+#          المسار القديم (الدخول على النزلة بعد شمعة الإشارة) باقٍ كما هو بدون أي تغيير؛ البوت الآن يبحث عن حالتين بدل حالة واحدة.
 # v019.32: كشف Alpaca الخالص (الربح = Equity − الإيداعات) + جلب أي بيانات ناقصة + عرض كل مراكز Alpaca في أمر 1 + مسارات ملفات ثابتة
 
 # v019.31: قفل لكل صفقة يمنع البيع/التسجيل المزدوج + إلغاء رسالة الدخول المكررة + حذف بقايا الدخول الاحتياطي (مسار 15:55 الملغي)
@@ -98,6 +100,13 @@ DIP_ENTRY_ATR_FRAC      = 0.5     # سعر الدخول المطلوب = سعر 
 DIP_ENTRY_DEADLINE_HOUR = 15      # آخر موعد لانتظار النزلة 15:55 بتوقيت نيويورك ثم تُلغى الصفقة
 DIP_ENTRY_DEADLINE_MIN  = 55
 DIP_ENTRY_POLL_SEC      = 2.0     # فحص السعر كل ثانيتين طول فترة انتظار النزلة
+# ─── v019.33: مسار امتصاص الصدمة (إضافة فقط؛ لا يغيّر مسار الدخول على النزلة القديم) ───
+# إشارة الدمج الأصلية على الشمعة 1 + إغلاق الشمعة 2 حمراء ➔ "إشارة امتصاص" على الشمعة 2 ➔ شراء مع بداية الشمعة 3 مباشرة (بدون انتظار نزلة إضافية)
+ABSORB_ENTRY_ENABLED   = True     # False = إيقاف المسار الجديد فقط والرجوع للسلوك القديم 100%
+ABSORB_REQUIRE_UPTREND = True     # لازم ترند AlgoAlpha يفضل صاعد عند إغلاق الشمعة 2 (لو انكسر الترند = مش امتصاص)
+ABSORB_MIN_BODY_ATR    = 0.0      # أقل جسم للشمعة الحمراء كنسبة من ATR (0 = أي شمعة إغلاقها تحت افتتاحها)
+ABSORB_MAX_DROP_ATR    = 2.0      # لو الشمعة 2 أغلقت تحت إغلاق شمعة الإشارة بأكثر من 2 ATR = انهيار وليس امتصاص (0 = تعطيل الفحص)
+ABSORB_MAX_GAP_UP_PCT  = 0.015    # لا مطاردة: لو سعر الشمعة 3 فوق إغلاق الشمعة 2 بأكثر من 1.5% ينتظر لحد 15:55 ثم يُلغى
 # ─── تقرير المرشحين التفصيلي في رسالة تيليجرام الصباحية (عرض فقط: لا يغيّر أي قرار دخول/خروج/ترتيب) ───
 CANDIDATE_REPORT_ENABLED = True   # False = الرجوع لشكل الرسالة القديم المختصر
 TG_MSG_LIMIT             = 3800   # أقصى طول للرسالة الواحدة قبل التقسيم التلقائي (حد تيليجرام 4096)
@@ -1764,6 +1773,7 @@ def generate_trade_id(ticker):
     return f"TRD-{today.strftime('%Y%m%d')}-{safe}-{_trade_seq[safe]:02d}"
 
 _notified_tickets = set()
+_absorb_tickets = set()   # v019.33: تذاكر الصفقات الداخلة عبر مسار امتصاص الصدمة
 
 def _notify_entry(ticker, ticket, entry_price, qty, tp_price,
                   profit_mode=None, mode_reason=None, levels_summary=None, ai_note=None):
@@ -1782,9 +1792,10 @@ def _notify_entry(ticker, ticket, entry_price, qty, tp_price,
     else:
         mode_line = f"\nTP: {tp_price:.4f} ({tp_pct:+.2f}%)"
     ai_line = f"\n🤖 الذكاء الاصطناعي: {_h(safe_truncate(ai_note, 110))}" if ai_note else ""
+    absorb_line = "\n🛡️ طريقة الدخول: امتصاص الصدمة (إشارة ➔ شمعة حمراء ➔ دخول)" if ticket in _absorb_tickets else ""
     send_telegram(
         f"🟢 <b>{_h(MODE_TAG)} شراء</b>  <b>{_h(ticker)}</b> [{_h(sec_lbl)}]\n{_h(ticket)}\nسعر الشراء: {entry_price:.4f}\n"
-        f"الكمية: {_fmt_qty(qty)} | المبلغ: ${NOTIONAL_PER_TRADE:.2f}{mode_line}{ai_line}\n"
+        f"الكمية: {_fmt_qty(qty)} | المبلغ: ${NOTIONAL_PER_TRADE:.2f}{mode_line}{ai_line}{absorb_line}\n"
         f"⚠️ Hard Stop −{int(HARD_STOP_PCT * 100)}%",
         disable_notification=True
     )
@@ -2047,7 +2058,7 @@ def _build_telegram_status_report():
             ai_tag = ""
             if ai:
                 ai_tag = f" | 🤖 #{ai.get('ai_rank', '?')} {ai.get('decision', '')}"
-            lines.append(f"   <b>{_h(s)}</b> [{_h(_resolve_unified_sector(s))}]  {_prep_badge(_sym_prep_state(ds_snap, s))}{_h(ai_tag)}")
+            lines.append(f"   <b>{_h(s)}</b> [{_h(_resolve_unified_sector(s))}]  {_prep_badge(_sym_prep_state(ds_snap, s))}{_sym_entry_tag(s)}{_h(ai_tag)}")
         if len(wl) > 20:
             lines.append(f"  ... و {len(wl) - 20} أسهم أخرى")
     else:
@@ -4633,6 +4644,9 @@ class SuperATR:
         self.sats_last_tqi = 0.0
         self.sats_last_vol_z = 0.0
         self.sats_last_er = 0.0
+        # v019.33: حالة مسار امتصاص الصدمة
+        self.absorb_entry = False      # True = الإشارة الحالية هي إشارة امتصاص (وليست إشارة دمج أصلية)
+        self._absorb_src = None        # بيانات شمعة الإشارة الأصلية السابقة (لو كانت الشمعة السابقة إشارة دمج حقيقية)
 
     def prep_state(self):
         """مطابق 100% لـ Pine: الإشارتان معاً أو SATS ثم انتظار قلبة Algo."""
@@ -4646,6 +4660,27 @@ class SuperATR:
 
     def is_hot_candidate(self):
         return self.prep_state() in ('CONFLUENCE_READY', 'WAIT_ALGO')
+
+    def entry_mode(self):
+        """ABSORB = إشارة امتصاص الصدمة | NEXT_BAR = إشارة الدمج الأصلية (الدخول على النزلة) | NONE = لا إشارة."""
+        if not self.confluence_entry_ready:
+            return 'NONE'
+        return 'ABSORB' if self.absorb_entry else 'NEXT_BAR'
+
+    def _absorb_check(self, o, c, atr, src):
+        """الشمعة 2 (المُغلقة الآن) بعد شمعة إشارة دمج حقيقية: هل هي شمعة امتصاص صالحة؟"""
+        try:
+            if not (c < o):
+                return False
+            if ABSORB_REQUIRE_UPTREND and self.algo_trend != 1:
+                return False
+            if atr > 0 and ABSORB_MIN_BODY_ATR > 0 and (o - c) < ABSORB_MIN_BODY_ATR * atr:
+                return False
+            if atr > 0 and ABSORB_MAX_DROP_ATR > 0 and (float(src.get('close') or 0) - c) > ABSORB_MAX_DROP_ATR * atr:
+                return False
+            return True
+        except Exception:
+            return False
 
     def _preview_rma(self, tr):
         if len(self._atr_seed_tr) + 1 < self.atr_period:
@@ -5329,9 +5364,21 @@ class SuperATR:
 
         # مطابق 100% لسطر Pine:
         # bool confluenceEntry = bullishShift and (sats_confirmedBuy or sats_confirmedBuy[1])
-        self.confluence_entry_ready = bool(
+        _real_ready = bool(
             bullish_shift_this_bar and (sats_confirmed_this_bar or self.sats_confirmed_buy_prev_bar)
         )
+        # v019.33: إشارة امتصاص الصدمة = (شمعة 1: إشارة دمج حقيقية) ثم (شمعة 2: أُغلقت حمراء) ➔ تُولَّد الإشارة على الشمعة 2
+        # فيدخل البوت تلقائياً في الشمعة 3 بنفس مسار الدخول المعتاد. الإشارة الحقيقية دائماً لها الأولوية، ولا تتسلسل الامتصاصات.
+        _absorb_ready = False
+        _atr_now = float(st['atr'] or (self.atr_history[-1] if self.atr_history else 0.0) or 0.0)
+        _src_prev = self._absorb_src
+        self._absorb_src = None
+        if _real_ready:
+            self._absorb_src = {'date': bar_date, 'close': float(c), 'atr': _atr_now}
+        elif ABSORB_ENTRY_ENABLED and _src_prev is not None:
+            _absorb_ready = self._absorb_check(o, c, _atr_now, _src_prev)
+        self.confluence_entry_ready = bool(_real_ready or _absorb_ready)
+        self.absorb_entry = bool(_absorb_ready)
         if self.confluence_entry_ready:
             self.confluence_entry_bar_date = bar_date
             _atr_sig = float(st['atr'] or (self.atr_history[-1] if self.atr_history else 0.0) or 0.0)
@@ -5392,6 +5439,7 @@ class SuperATR:
             self.pending_signal_bar_date = None
             self.confluence_entry_ready = False
             self.confluence_entry_bar_date = None
+            self.absorb_entry = False
         return True
 
     def _session_date(self, timestamp):
@@ -5465,6 +5513,8 @@ class SuperATR:
             st['atr_at_entry'] = round(atr_at_entry, 4)
             st['tp_price'] = tp_price
             st['entry_basis'] = 'next_bar_open'
+            st['entry_mode'] = 'ABSORB' if self.absorb_entry else 'NEXT_BAR'
+            self.absorb_entry = False
             self.pending_bounce_entry = False
             self.pending_entry_price = None
             self.pending_atr = None
@@ -6332,6 +6382,7 @@ def _gather_ai_candidate_brief(sym):
         },
         'news_vote': bundle.get('vote', 'NEUTRAL'),
         'news_headlines': headlines,
+        'entry_mode': ('ABSORB' if (sa is not None and getattr(sa, 'absorb_entry', False)) else 'NEXT_BAR_DIP'),
     }
     brief['levels_context'] = _levels_context(sym, pre_px if (pre_px and pre_px > 0) else last_close)
     return brief
@@ -6361,7 +6412,10 @@ def _build_ai_morning_prompt(briefs, vix_val=None, qqq_trend=0):
     _AI_TIMING_B = ("Approved orders are placed during the NEXT session only after the price dips "
                     f"{DIP_ENTRY_ATR_FRAC} ATR below the signal close; if that dip does not happen before "
                     f"{DIP_ENTRY_DEADLINE_HOUR}:{DIP_ENTRY_DEADLINE_MIN:02d} ET the trade is cancelled. "
-                    "APPROVE = normal dip entry; DIP_ONLY = the bot also waits for max_entry_price.")
+                    "APPROVE = normal dip entry; DIP_ONLY = the bot also waits for max_entry_price. "
+                    "Candidates with entry_mode=ABSORB are different: the signal candle was followed by a red absorption "
+                    "candle, so the bot enters at the start of the next session without waiting for a dip "
+                    "(still cancelled after the deadline).")
     market_ctx = {
         'date_et': datetime.now(ET).strftime('%Y-%m-%d %H:%M ET'),
         'vix': vix_val,
@@ -7961,6 +8015,7 @@ def _register_bounce_watch(sym, superatr, signal_close, signal_atr, signal_tp_pr
         'prev_super_trend': getattr(superatr, 'prev_super_trend', None),
         'algo_trend_at_signal': getattr(superatr, 'algo_trend', 0),
         'signal_fired': False,
+        'entry_mode': 'ABSORB' if getattr(superatr, 'absorb_entry', False) else 'NEXT_BAR',
     }
     with _state_lock:
         _daily_state['stage3_bounce_details'][sym] = {
@@ -7971,10 +8026,12 @@ def _register_bounce_watch(sym, superatr, signal_close, signal_atr, signal_tp_pr
             'registered_at': now_ts,
             'expires_at': now_ts + BOUNCE_SIGNAL_TTL_SEC,
             'signal_fired': False,
+            'entry_mode': 'ABSORB' if getattr(superatr, 'absorb_entry', False) else 'NEXT_BAR',
         }
     _save_daily_state()
     prev_txt = f"prev_bar(close={prev_bar['c']:.4f})" if prev_bar else "prev_bar(None)"
-    print(f"   ⚡ confluence_watch +{sym} | close={signal_close:.4f} | ATR={signal_atr:.4f} | "
+    _mode_tag = "🛡️ABSORB" if getattr(superatr, 'absorb_entry', False) else "NEXT_BAR"
+    print(f"   ⚡ confluence_watch +{sym} [{_mode_tag}] | close={signal_close:.4f} | ATR={signal_atr:.4f} | "
           f"bar={signal_bar_date_str} | {prev_txt} | trend={superatr.algo_trend}")
 
 def _restore_bounce_from_details(sym, details, superatr):
@@ -7993,6 +8050,7 @@ def _restore_bounce_from_details(sym, details, superatr):
         'prev_super_trend': getattr(superatr, 'prev_super_trend', None),
         'algo_trend_at_signal': getattr(superatr, 'algo_trend', 0),
         'signal_fired': details.get('signal_fired', False),
+        'entry_mode': details.get('entry_mode') or ('ABSORB' if getattr(superatr, 'absorb_entry', False) else 'NEXT_BAR'),
     }
 
 def _build_origin(sym, via, keep_existing=False):
@@ -8046,6 +8104,7 @@ def _rearm_pending(sym):
     sa.pending_signal_bar_date = d
     sa.confluence_entry_ready = True
     sa.confluence_entry_bar_date = d
+    sa.absorb_entry = (bw.get('entry_mode') == 'ABSORB')
     bw['signal_fired'] = False
     with _state_lock:
         if sym in _daily_state['stage3_bounce_details']:
@@ -8724,6 +8783,34 @@ def _any_dip_waiting():
         pass
     return False
 
+def _is_absorb_mode(sa, bw):
+    try:
+        if (bw or {}).get('entry_mode') == 'ABSORB': return True
+        return bool(getattr(sa, 'absorb_entry', False))
+    except Exception:
+        return False
+
+def _absorb_entry_gate(sym, w, sa, bw, price, now_et, sig_close):
+    """مسار امتصاص الصدمة: الشمعة 2 أُغلقت حمراء ➔ الشراء مع بداية الشمعة 3 بدون انتظار نزلة إضافية.
+    GO = ادخل الآن | WAIT = السعر طالع فوق إغلاق الشمعة 2 أكثر من الحد (لا مطاردة) | EXPIRED = عدّى 15:55 أو يوم جديد."""
+    holder = bw if bw is not None else w
+    today_s = str(now_et.date())
+    if not holder.get('absorb_wait_day'):
+        holder['absorb_wait_day'] = today_s
+    if holder.get('absorb_wait_day') != today_s:
+        return 'EXPIRED', f"absorb_not_entered_session_ended({holder.get('absorb_wait_day')})"
+    if _dip_deadline_passed(now_et):
+        print(f"   ❌ {sym}: مسار الامتصاص لم يُنفَّذ حتى {DIP_ENTRY_DEADLINE_HOUR}:{DIP_ENTRY_DEADLINE_MIN:02d} ET. إلغاء.")
+        return 'EXPIRED', f"absorb_not_entered_by_{DIP_ENTRY_DEADLINE_HOUR}:{DIP_ENTRY_DEADLINE_MIN:02d}"
+    if sig_close > 0 and ABSORB_MAX_GAP_UP_PCT > 0:
+        max_p = sig_close * (1.0 + ABSORB_MAX_GAP_UP_PCT)
+        if price > max_p:
+            return 'WAIT', f"absorb_gap_up({price:.4f}>{max_p:.4f})"
+    if not holder.get('_absorb_go_logged'):
+        holder['_absorb_go_logged'] = True
+        print(f"   🛡️ {sym}: شمعة امتصاص (الشمعة 2 حمراء) ➔ دخول مع بداية الشمعة 3 @ {price:.4f}")
+    return 'GO', f"absorb_ok({price:.4f})"
+
 def _smooth_entry_gate(sym, w, sa, price, now_et):
     if not ENTRY_SMOOTH_GUARD_ENABLED:
         return 'GO', 'disabled'
@@ -8757,6 +8844,8 @@ def _smooth_entry_gate(sym, w, sa, price, now_et):
 
         # ─── الدخول على النزلة: سعر الإشارة - 0.5 ATR | آخر موعد 15:55 ET وإلا تُلغى الصفقة ───
         if DIP_ENTRY_ENABLED:
+            if _is_absorb_mode(sa, bw):
+                return _absorb_entry_gate(sym, w, sa, bw, price, now_et, sig_close)
             return _dip_entry_gate(sym, w, sa, bw, price, now_et, sig_close)
 
         if min_open <= ENTRY_FAST_OPEN_MINUTES:
@@ -8948,13 +9037,16 @@ def _check_watchlist_entry_locked(sym):
         fund_decision = extra['fv']['decision'] if extra else 'PASS'
         news_sentiment = extra.get('news_code', 'N/A') if extra else 'N/A'
         ticket = generate_trade_id(sym)
+        _is_abs = (st.get('entry_mode') == 'ABSORB') or _is_absorb_mode(sa, bounce_watchlist.get(sym))
+        if _is_abs:
+            _absorb_tickets.add(ticket)
         atr_val = st.get('atr_at_entry', w.get('atr', 0))
         tp_price = st.get('tp_price', round(price * (1 + TP_PCT), 4))
         entry_actual = st.get('entry_price', price)
         signal_bar = (bounce_watchlist.get(sym) or {}).get('signal_bar_date')
         ok_exec, msg, info = execute_paper_trade(
             sym, entry_estimate=entry_actual, tp_estimate=tp_price,
-            sentiment='CONFLUENCE_NEXT_BAR',
+            sentiment=('CONFLUENCE_ABSORB' if _is_abs else 'CONFLUENCE_NEXT_BAR'),
             fundamental_decision=fund_decision,
             notional_override=AUTO_BRIDGE_EXECUTE_NOTIONAL,
             atr_at_entry=atr_val, ticket=ticket
@@ -8980,9 +9072,9 @@ def _check_watchlist_entry_locked(sym):
                 fund_decision=fund_decision, news_sentiment=news_sentiment,
                 profit_mode=(info or {}).get('profit_mode')
             )
-            print(f"   ✅ confluence EXEC {sym} @ {entry_actual:.4f} | ATR={atr_val:.4f} | SEC={_resolve_unified_sector(sym)} | MODE={(info or {}).get('profit_mode')} | ticket={ticket}")
+            print(f"   ✅ confluence EXEC {sym} [{'🛡️ABSORB' if _is_abs else 'DIP'}] @ {entry_actual:.4f} | ATR={atr_val:.4f} | SEC={_resolve_unified_sector(sym)} | MODE={(info or {}).get('profit_mode')} | ticket={ticket}")
             try:
-                _dlog(sym, 'EXECUTED', f"دخول على النزلة | هدف {_f2(tp_price)} | ATR {_f2(atr_val)} | {(info or {}).get('profit_mode', '')}",
+                _dlog(sym, 'EXECUTED', f"{'دخول امتصاص صدمة (شمعة 2 حمراء ➔ شمعة 3)' if _is_abs else 'دخول على النزلة'} | هدف {_f2(tp_price)} | ATR {_f2(atr_val)} | {(info or {}).get('profit_mode', '')}",
                       'entry', entry_actual)
             except Exception as _e: print(f"   ⚠️ decision log exec: {_e}")
             _remove_from_all_pipelines(sym, "executed_ok")
@@ -10661,6 +10753,15 @@ def _prep_badge(pstate):
         'WAIT_ALGO':        "🔶 تحضير: ظهرت SATS BUY  بانتظار قلبة AlgoAlpha",
         'UPTREND_ONLY':     "📌 ترند صاعد عام",
     }.get(str(pstate or ''), "⏳ قيد المتابعة")
+
+def _sym_entry_tag(sym):
+    try:
+        sa = (watchlist.get(sym) or {}).get('superatr')
+        if sa is not None and sa.entry_mode() == 'ABSORB':
+            return "  🛡️ امتصاص صدمة"
+    except Exception:
+        pass
+    return ""
 
 def _sym_prep_state(ds, sym):
     w = watchlist.get(sym)
