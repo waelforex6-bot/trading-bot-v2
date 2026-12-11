@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-# v019.32: كشف Alpaca الخالص (الربح = Equity − الإيداعات) + جلب أي بيانات ناقصة + عرض كل مراكز Alpaca في أمر 1 + مسارات ملفات ثابتة
 
+# v019.33: أمر 2 (الصفقات المفتوحة) يقرأ من Alpaca أولاً ويزامن المراكز الناقصة قبل العرض بدل الاعتماد على الذاكرة فقط
+# v019.32: كشف Alpaca الخالص (الربح = Equity − الإيداعات) + جلب أي بيانات ناقصة + عرض كل مراكز Alpaca في أمر 1 + مسارات ملفات ثابتة
 # v019.31: قفل لكل صفقة يمنع البيع/التسجيل المزدوج + إلغاء رسالة الدخول المكررة + حذف بقايا الدخول الاحتياطي (مسار 15:55 الملغي)
-# v019.30: توحيد التوقيت (نيويورك) + المشرف يُعرَف تلقائياً ودائماً + Alpaca المرجع الوحيد للأرقام + كشف Alpaca الرسمي (أمر 5 / زر 🏦) مع ملف CSV
+# v019.30: توحيد التوقيت (نيويورك) + المشرف يُعرَف تلقائياً ودائماً + Alpaca المرجع الوحيد للأرقام + كشف Alpaca الرسمي (أمر 5 / زر ) مع ملف CSV
 # v019.29-dip-entry  فلتر الذكاء الاصطناعي الصباحي (مرة واحدة 9:00 ص ET) + مؤشر الأداء التفاعلي + تنويع القطاعات
 # - اكتشاف تلقائي من المفتاح (PK تجريبي / AK حقيقي) + عزل تام لقاعدة البيانات وملف الحالة
 # - أسهم وصناديق ETFs أمريكية فقط (إيقاف الكريبتو تماماً) | مبلغ الصفقة $3.75 على 3 مراحل
@@ -12,12 +13,11 @@
 # - الإبقاء على نظام الحماية والمؤشرات الأصلي كما هو تماماً دون لمس
 #          فلتر لأقوى 12 مرشحاً جهّزهم البوت (ترتيب/حجب) | مؤشر قوة البوت (ربح موزون) + مطابقة Alpaca في تيليجرام
 #          الدخول(الإشارة)/الخروج/الوقف/جني الأرباح = نفس نسخة 14 دون تغيير
-# v019.28: سجل قرارات CSV + دخول احتياطي على الشمعة التالية (الطريقة القديمة) + رؤية تيليجرام موسّعة (تبويب 📜 السجل + أمر 4 + ملخص 16:05)
+# v019.28: سجل قرارات CSV + دخول احتياطي على الشمعة التالية (الطريقة القديمة) + رؤية تيليجرام موسّعة (تبويب  السجل + أمر 4 + ملخص 16:05)
 # v019.29: حذف الشراء قبل الإغلاق (15:55) نهائياً | الدخول فقط على نزلة 0.5 ATR تحت سعر الإشارة وإلا إلغاء الساعة 15:55 ET
 #          (فحص غير معطِّل كل ثانيتين بدون while/sleep داخل الشراء) | وقف الكارثة 25% فقط | تعادل 1 ATR (+0.1) | تتبع 1 ATR
 #          قفل الأرباح 2% / 2.5% / 1% / أرضية 1% | الهدف الأول: 6% أو 2.5 ATR وبيع 50% | تتبع المرحلة 3 = 1 ATR
 # v019.27+gate: بوابة البيع الجزئي قبل S1/S2  تتحقق من fractionable من المنصة وحد 1$ للجزء والباقي، ولو الصفقة صغيرة = احتفاظ والأرضية تحمي (لا تغيير في باقي المنطق)
-
 # ==============================================================================
 # PART 1 / 12: IMPORTS, SECRETS & CONFIGURATION (الإعدادات والثوابت)
 # ==============================================================================
@@ -49,7 +49,6 @@ from alpaca.trading.enums import (
 import yfinance as yf
 import finnhub
 from dotenv import load_dotenv
-
 try:
     import matplotlib
     matplotlib.use("Agg")
@@ -60,7 +59,6 @@ try:
 except Exception as _mpl_err:
     MATPLOTLIB_OK = False
     print(f"⚠️ matplotlib غير متاح للرسم البياني: {_mpl_err}")
-
 load_dotenv()
 nest_asyncio.apply()
 try:
@@ -68,10 +66,8 @@ try:
     if hasattr(sys.stderr, 'reconfigure'): sys.stderr.reconfigure(encoding='utf-8')
 except Exception:
     pass
-
 def _clean_env(name, default=""):
     return os.getenv(name, default).strip().strip('"').strip("'")
-
 # ─── الأسرار وكشف وضع الحقيقي / التجريبي تلقائياً ───
 ALPACA_KEY         = _clean_env("ALPACA_KEY", "YOUR_KEY_HERE")
 ALPACA_SECRET      = _clean_env("ALPACA_SECRET", "YOUR_SECRET_HERE")
@@ -83,7 +79,6 @@ _admin_ids_raw     = _clean_env("TELEGRAM_ADMIN_IDS", "")
 TELEGRAM_ADMIN_IDS = {x.strip() for x in _admin_ids_raw.split(",") if x.strip()}
 TRADING_MODE_ENV   = _clean_env("TRADING_MODE", "auto").lower()
 ALLOW_LIVE_ENV     = _clean_env("ALLOW_LIVE_TRADING", "auto").lower()
-
 # ─── إعدادات فلتر الذكاء الاصطناعي الصباحي (مرة واحدة قبل الافتتاح بنصف ساعة) ───
 GEMINI_API_KEY          = _clean_env("GEMINI_API_KEY", "")
 GEMINI_MODEL            = _clean_env("GEMINI_MODEL", "gemini-3.8-flash")
@@ -106,7 +101,6 @@ AI_MIN_FIRST_TARGET_PCT = 3.5     # حد أمان أدنى لأول هدف (%) �
 AI_MIN_FIRST_TARGET_ATR = 1.2     # حد أمان أدنى لأول هدف بمضاعف ATR
 AI_FALLBACK_RETRY_SEC   = 180     # إعادة المحاولة عند فشل الاتصال المؤقت قبل الافتتاح
 AI_TIMEOUT_SEC          = 90
-
 if ALPACA_KEY.startswith("PK"):
     IS_LIVE = False
 elif ALPACA_KEY.startswith("AK"):
@@ -117,20 +111,15 @@ elif ALPACA_KEY.startswith("AK"):
     IS_LIVE = True
 else:
     raise RuntimeError("⛔ مفتاح ALPACA_KEY غير صالح أو غير مضبوط (يجب أن يبدأ بـ PK للتجريبي أو AK للحقيقي)")
-
 if TRADING_MODE_ENV == "live" and not IS_LIVE:
     raise RuntimeError("⛔ تعارض في .env: TRADING_MODE=live بينما المفتاح يبدأ بـ PK (تجريبي)")
-
 MODE_TAG    = "[LIVE حقيقي]" if IS_LIVE else "[PAPER تجريبي]"
 MODE_SUFFIX = "live" if IS_LIVE else "paper"
-
 try:
     finnhub_client = finnhub.Client(api_key=FINNHUB_KEY) if FINNHUB_KEY != "YOUR_FINNHUB_KEY" else None
 except Exception:
     finnhub_client = None
-
 trading = TradingClient(ALPACA_KEY, ALPACA_SECRET, paper=(not IS_LIVE))
-
 # ─── قوائم المتابعة والأصول (أسهم و ETFs أمريكية فقط  الكريبتو معطل) ───
 FULL_WATCHLIST = {
     "QQQ": "Nasdaq OR Federal Reserve OR QQQ ETF official news",
@@ -163,7 +152,6 @@ COMMODITY_ETFS_SET = set(COMMODITY_ETFS)
 CRYPTO_SYMBOLS = []       # معطّل تماماً (أسهم و ETFs أمريكية فقط)
 CRYPTO_SYMBOLS_SET = set()
 FINNHUB_INDIVIDUAL_STOCKS = {"NVDA", "AAPL", "AMD", "TSM", "MU", "AVGO", "TSLA", "PANW", "CRWD", "ZS", "RBRK", "EXPD"}
-
 # ─── إعدادات التداول والمطابقة مع TradingView (5 سنوات) ───
 NOTIONAL_PER_TRADE = 3.75
 MIN_NOTIONAL = 1.0
@@ -208,7 +196,6 @@ CATASTROPHIC_ATR_MULT = 8.0
 WICK_BUFFER_ATR = 0.3
 HARD_STOP_PCT = 0.25             # الكارثة 25% فقط هي الحماية الوحيدة في حالة النزول
 HARD_STOP_GAP_GUARD = True
-
 # ─── إعدادات تنويع القطاعات ومؤشر الأداء المثبت ───
 SECTOR_DIVERSIFICATION_ENABLED = True
 SECTOR_MAX_OPEN_TRADES = 2          # سقف صارم: بحد أقصى صفقتان مفتوحتان في القطاع الواحد
@@ -219,29 +206,24 @@ BLOCK_RECENT_CYCLICAL_HOURS = 48    # منع دخول سهم عليه تخفيض
 SECTOR_RR_WAIT_LOG_SEC = 300
 PERF_SNAPSHOT_INTERVAL_SEC = 1800   # لقطة كل 30 دقيقة تلقائياً
 PERF_NEW_TRADE_MIN_USD = 3.65       # حساب الصفقات الجديدة ($3.75+) بدقة مع هامش الكسور
-
 # ─── إعدادات فلتر السبريد الحقيقي في S2 (SIP متأخر 16 دقيقة) ───
 SPREAD_FILTER_ENABLED = True
 SPREAD_MAX_PCT        = 0.10    # الحد الأقصى للسبريد المسموح في السكانر S2 (0.10%)
 SPREAD_SIP_DELAY_MIN  = 16      # تأخر 16 دقيقة للعمل على الخطة المجانية
 SPREAD_WINDOW_MINUTES = 10      # نافذة سحب عروض الأسعار لحساب الوسيط
-
 # ─── إعدادات فلتر السبريد اللحظي قبل الشراء (Pre-Entry Spread Guard) ───
 ENTRY_SPREAD_GUARD_ENABLED   = True
 ENTRY_SPREAD_MAX_PCT         = 0.15    # الحد الأقصى للسبريد المسموح عند الدخول الفعلي (0.15%)
 ENTRY_SPREAD_HARD_MAX_PCT    = 0.50    # حد IEX الصارم في أول 18 دقيقة قبل توفر SIP المتأخر
 ENTRY_SPREAD_QUOTE_MAX_AGE_S = 60      # أقصى عمر لعرض السعر اللحظي بالثواني
 ENTRY_SPREAD_WAIT_LOG_SEC    = 120     # فترة تكرار رسالة انتظار هدوء السبريد
-
 # ─── توقيت فحص إغلاق الشمعة اليومية داخل وقت السوق ───
 BAR_CLOSE_HOUR_ET   = 15
 BAR_CLOSE_MINUTE_ET = 55
-
 # ─── إعدادات التليجرام والتقارير والتحكم الثنائي ───
 TELEGRAM_LISTENER_ENABLED = True
 TELEGRAM_POLL_TIMEOUT_SEC = 25
 TELEGRAM_SEND_SCANNER_REPORTS = False   # معطّل: لوحة مؤشر الأداء المثبتة + أزرار تفاعلية + صفقات بصمت
-
 # ─── إعدادات SATS Preset Swing (مطابقة لـ Pine على الفريم اليومي) ───
 SATS_ATR_LEN        = 21
 SATS_BASE_MULT      = 2.5
@@ -274,7 +256,6 @@ SATS_TQI_STRUCT_LEN = 20
 SATS_TQI_MOM_LEN    = 10
 SATS_TQI_VOL_MODE   = "ATR balance"
 SATS_WARMUP_BARS    = 119
-
 SATS_USE_STRUCTURE    = True
 SATS_PIVOT_LEN        = 3
 SATS_PIVOT_MAX_AGE    = 100
@@ -309,14 +290,12 @@ SATS_REENTRY_LEN      = 10
 SATS_REENTRY_COOLDOWN = 3
 SATS_MAX_REENTRIES    = 1
 SATS_MIN_RISK_TICKS   = 2
-
 # ─── إعدادات نظام الأرباح الثلاثي (3 أوضاع × 3 مراحل) ───
 PROFIT_LOCK_ENABLED = True
 PROFIT_LOCK_HALF_SELL_PCT = 2.0    # يبيع النص فوراً لو كسب 2%
 PROFIT_LOCK_TRAIL_START = 2.5      # يبدأ التتبع لو كسب 2.5%
 PROFIT_LOCK_TRAIL_GAP_PCT = 1.0    # مسافة التتبع 1%
 PROFIT_LOCK_TRAIL_FLOOR = 1.0      # أرضية الربح 1% (يخرج كسبان مهما حصل)
-
 PROFIT_MODE_VIX_CALM = 22.0
 PROFIT_MODE_VIX_STRESS = 28.0
 PROFIT_MARKET_INDEX = "QQQ"
@@ -329,7 +308,6 @@ PROFIT_MIN_REMAINING_USD = 0.05
 PARTIAL_SELL_MIN_USD  = 1.0      # حد المنصة الأدنى لأي أمر كسري (قيمة الأمر بالدولار)
 PARTIAL_SELL_BUFFER   = 1.05     # هامش أمان لحركة السعر بين القرار والتنفيذ
 PARTIAL_GATE_FALLBACK = "HOLD"   # لو الجزئي مستحيل: "HOLD" = يكمل للهدف الأعلى | "SELL_ALL" = يبيع الكل
-
 PROFIT_MODES = {
     'RUNNER': {
         'label': 'وضع الموجة',
@@ -363,7 +341,6 @@ PROFIT_MODES = {
     },
 }
 USE_FRACTIONAL = True
-
 # ─── إعدادات درع الحماية من المخالفات ───
 COMPLIANCE_GUARD_ENABLED = True
 STRICT_T1_SETTLEMENT = True
@@ -371,7 +348,6 @@ COMPLIANCE_USE_CASH_ONLY = True
 MIN_CASH_RESERVE_USD = 2.00
 MIN_CASH_RESERVE_PCT = 0.05
 COMPLIANCE_ACCOUNT_CACHE_SEC = 5
-
 # ─── إعدادات السكانر ───
 SCANNER_ENABLED = True
 SCANNER_DEEP_TOP_N = 80
@@ -405,7 +381,6 @@ SCANNER_LOWVOL_ETF_ATR = 0.8
 SCANNER_INTERVAL_SEC = 1800
 SCANNER_STAGE1_BATCH_MAX = 400
 SCANNER_STAGE1_MAX_RETRIES = 3
-
 AUTO_BRIDGE_ENABLED = True
 AUTO_BRIDGE_MAX_CANDIDATES = 5
 AUTO_BRIDGE_MIN_SCORE = 0.0
@@ -414,7 +389,6 @@ AUTO_BRIDGE_REQUIRE_FUNDAMENTAL = True
 AUTO_BRIDGE_EXECUTE_NOTIONAL = NOTIONAL_PER_TRADE
 BOUNCE_SIGNAL_TTL_SEC = 7 * 24 * 3600
 AUTO_BRIDGE_MAX_AGE_SEC = BOUNCE_SIGNAL_TTL_SEC
-
 S3_HOT_CANDIDATES_ONLY = True
 REPORT_HIDE_REJECTED = True
 ENTRY_REQUIRE_CLOSED_BAR_CONFIRM = True
@@ -426,7 +400,6 @@ TREND_QUALITY_SLOPE_BARS = 5
 ENTRY_PRICE_GUARD_ENABLED = True
 ENTRY_MAX_GAP_DOWN_ATR = 1.0
 ENTRY_SIGNAL_PRICE_TOL = 0.01
-
 # ─── إعدادات الدخول السلس عند الافتتاح ومنع مطاردة الصعود ───
 ENTRY_SMOOTH_GUARD_ENABLED = True
 ENTRY_FAST_OPEN_MINUTES = 3
@@ -443,7 +416,6 @@ ENTRY_CRYPTO_CUTOFF_HOURS = 4.0
 SCANNER_OFFHOURS_INTERVAL_SEC = 120
 SCANNER_OFFHOURS_NEW_PER_CYCLE = 600
 SCANNER_OFFHOURS_CHUNK_SLEEP = 2
-
 DYNAMIC_UNIVERSE_ENABLED = True
 DYNAMIC_UNIVERSE_ETF_ONLY = False
 DYNAMIC_UNIVERSE_EXCHANGES = {"NYSE", "NASDAQ", "ARCA", "AMEX", "BATS"}
@@ -458,7 +430,6 @@ SCORE_W_LIQ = 0.15
 SCORE_W_ATR = 0.50
 SCORE_MOM_DAYS = 5
 VIX_HIGH_THRESHOLD = 25.0
-
 SECTOR_ETF_MAP = {
     "QQQ": "QQQ", "XBI": "XBI", "SMH": "SMH", "SOXX": "SOXX", "XSD": "XSD", "ARKK": "ARKK", "XME": "XME",
     "NVDA": "SMH", "AAPL": "QQQ", "AMD": "SMH", "TSM": "SMH", "MU": "SMH", "AVGO": "SMH", "TSLA": "QQQ",
@@ -473,7 +444,6 @@ YF_SECTOR_TO_ETF = {
     "Utilities": "XLU", "Communication Services": "XLC"
 }
 CRYPTO_NEWS_QUERIES = {}
-
 # ─── خريطة القطاعات الموحدة (تجميع الصناديق والأسهم المتشابهة للتنويع والحساب) ───
 UNIFIED_SECTOR_MAP = {
     "SMH": "Semiconductors", "SOXX": "Semiconductors", "XSD": "Semiconductors", "SOXL": "Semiconductors",
@@ -543,7 +513,6 @@ YF_SECTOR_TO_UNIFIED = {
 _unified_sector_cache = {}
 _unified_sector_lock = threading.Lock()
 _unified_sector_db_loaded = False
-
 def _load_sector_cache_from_db():
     global _unified_sector_db_loaded
     if _unified_sector_db_loaded:
@@ -560,7 +529,6 @@ def _load_sector_cache_from_db():
                             _unified_sector_cache[str(k).upper()] = str(v)
     except Exception:
         pass
-
 def _save_sector_cache_to_db():
     try:
         with _unified_sector_lock:
@@ -568,7 +536,6 @@ def _save_sector_cache_to_db():
         _kv_set("unified_sector_cache", json.dumps(snap, ensure_ascii=False))
     except Exception:
         pass
-
 def _classify_etf_name_sector(text):
     u = str(text or "").upper()
     if not u:
@@ -598,7 +565,6 @@ def _classify_etf_name_sector(text):
     if any(w in u for w in ("S&P 500", "RUSSELL", "DOW JONES", "TOTAL STOCK", "TOTAL MARKET")):
         return "Broad Index"
     return None
-
 def _resolve_unified_sector(sym):
     sym = str(sym or "").strip().upper()
     if not sym:
@@ -631,7 +597,6 @@ def _resolve_unified_sector(sym):
         _unified_sector_cache[sym] = sec
     _save_sector_cache_to_db()
     return sec
-
 ET = ZoneInfo('America/New_York')
 _RUN_STARTED_AT = datetime.now(ET)
 _RUN_ID = _RUN_STARTED_AT.strftime('%Y%m%d-%H%M%S')
@@ -643,12 +608,10 @@ bounce_watchlist = {}
 _stock_hist_client = None
 _crypto_hist_client = None
 _trades_lock = threading.RLock()
-
 # ─── قفل خاص بكل صفقة: يمنع خيطين (المراقبة / الأخبار / إغلاق الشمعة / الإغلاق اليدوي / المزامنة)
 #     من البيع أو تسجيل الخروج لنفس الصفقة في نفس اللحظة ───
 _trade_locks = {}
 _trade_locks_guard = threading.Lock()
-
 def _trade_lock(ticker):
     with _trade_locks_guard:
         lk = _trade_locks.get(ticker)
@@ -656,7 +619,6 @@ def _trade_lock(ticker):
             lk = threading.RLock()
             _trade_locks[ticker] = lk
         return lk
-
 def _with_trade_lock(timeout=None):
     """timeout=None: لو الصفقة مشغولة بعملية أخرى نتخطى الآن (الفحص القادم يعيد المحاولة).
     timeout=رقم: ننتظر حتى هذا العدد من الثواني ثم نتخطى.
@@ -677,19 +639,15 @@ def _with_trade_lock(timeout=None):
         return wrapper
     return deco
 _missing_pos_strikes = {}
-
 _ai_on = bool(AI_FILTER_ENABLED and GEMINI_API_KEY)
 print(f"✅ Config v019.29-dip-entry {MODE_TAG} | ${NOTIONAL_PER_TRADE}/trade | {len(ACTIVE_WATCHLIST)} أصل + {len(COMMODITY_ETFS)} ETF | CRYPTO=OFF | Matplotlib={'OK' if MATPLOTLIB_OK else 'MISSING'}")
 print(f"   DB={DB_NAME} | STATE={STATE_FILE} | SPREAD_S2<={SPREAD_MAX_PCT}% | SPREAD_ENTRY<={ENTRY_SPREAD_MAX_PCT}% | BAR_CLOSE={BAR_CLOSE_HOUR_ET:02d}:{BAR_CLOSE_MINUTE_ET:02d} ET")
 print(f"   AI Morning Filter: {'مفعّل (' + GEMINI_MODEL + f' @ {AI_FILTER_HOUR_ET:02d}:{AI_FILTER_MINUTE_ET:02d} ET)' if _ai_on else '⚠️ معطّل (أضف GEMINI_API_KEY في .env)'}")
 print(f"   Telegram: {'مفعّل (لوحة مؤشر الأداء التفاعلية المثبتة + أمر 1/2/3)' if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID else '⚠️ معطّل'}")
-
 def _is_crypto(s):
     return "/" in str(s)
-
 def _yf_symbol(s):
     return s.replace("/", "-") if _is_crypto(s) else s
-
 def _normalize_alpaca_symbol(sym):
     if sym in CRYPTO_SYMBOLS_SET:
         return sym
@@ -697,7 +655,6 @@ def _normalize_alpaca_symbol(sym):
         if c.replace("/", "") == sym:
             return c
     return sym
-
 # ==============================================================================
 # PART 2 / 12: DAILY PIPELINE STATE & LEDGER (الحالة اليومية والسجل الموحد JSON)
 # ==============================================================================
@@ -719,18 +676,15 @@ _state_io = {
     'loaded_ok': None, 'loaded_at': None, 'load_msg': 'لم يُحمّل بعد',
     'loaded_counts': {}, 'last_saved_at': None, 'last_save_ok': None, 'last_save_err': ''
 }
-
 def _state_default(date_str):
     d = {'date': date_str, 'day_started_at': datetime.now(ET).isoformat()}
     for k in _STATE_SETS:  d[k] = set()
     for k in _STATE_DICTS: d[k] = {}
     for k in _STATE_LISTS: d[k] = []
     return d
-
 _daily_state = _state_default(None)
 _DAILY_DICTS = ('stage1_failed', 'stage1_fetch_diag', 'ai_plan', 'ai_plan_meta')
 _DAILY_LISTS = ('stage3_expired', 'stage3_removed', 'stage4_executed', 'stage4_rejected', 'stage4_temporary')
-
 def _ledger_forget_locked(sym):
     d = _daily_state
     for k in ('stage1_done', 'stage2_done', 'stage2_passed'):
@@ -740,11 +694,9 @@ def _ledger_forget_locked(sym):
     if sym not in open_trades:
         d['lineage'].pop(sym, None)
     d['stage2_received'] = [x for x in d['stage2_received'] if x != sym]
-
 def _ledger_is_permanent_locked(sym):
     d = _daily_state
     return sym in d['stage2_passed'] or sym in d['stage3_watchlist'] or sym in watchlist
-
 def _ledger_purge_locked(new_day=False):
     today = datetime.now(ET).date().isoformat()
     n = 0
@@ -774,11 +726,9 @@ def _ledger_purge_locked(new_day=False):
         if sym not in open_trades and not _ledger_is_permanent_locked(sym):
             d['monitor_meta'].pop(sym, None)
     return n
-
 def _ledger_purge(new_day=False):
     with _state_lock:
         return _ledger_purge_locked(new_day)
-
 def _roll_day_locked(today):
     d = _daily_state
     old = d.get('date')
@@ -792,16 +742,14 @@ def _roll_day_locked(today):
     d['date'] = today
     d['day_started_at'] = datetime.now(ET).isoformat()
     n = _ledger_purge_locked(new_day=True)
-    print(f"   🔄 [Rotation] يوم جديد {old} ➔ {today}  صُفّرت قوائم النشاط اليومي فقط | أُعيد فحص {n} مستبعد | "
+    print(f"    [Rotation] يوم جديد {old} ➔ {today}  صُفّرت قوائم النشاط اليومي فقط | أُعيد فحص {n} مستبعد | "
           f"المرشحون الباقون: S2={len(d['stage2_passed'])} watchlist={len(d['stage3_watchlist'])}")
-
 def _reset_daily_state_if_new_day():
     today = datetime.now(ET).date().isoformat()
     with _state_lock:
         if _daily_state['date'] == today:
             return
         _roll_day_locked(today)
-
 def _load_daily_state():
     global _daily_state
     today = datetime.now(ET).date().isoformat()
@@ -850,9 +798,8 @@ def _load_daily_state():
     _io(True, ("تم التحميل  تغيّر اليوم فصُفّرت قوائم النشاط اليومي فقط وبقي المرشحون" if rolled else "تم التحميل بنجاح"), counts)
     if rolled:
         _save_daily_state()
-    print(f"   💾 Daily state loaded ({MODE_SUFFIX}): s1_done={counts['s1_done']} "
+    print(f"    Daily state loaded ({MODE_SUFFIX}): s1_done={counts['s1_done']} "
           f"| s2_passed={counts['s2_passed']} | watchlist={counts['watchlist']} | executed={counts['executed']} | ai_plan={counts['ai_plan']}")
-
 def _save_daily_state():
     try:
         with _state_lock:
@@ -869,7 +816,6 @@ def _save_daily_state():
     except Exception as e:
         _state_io.update(last_save_ok=False, last_save_err=str(e)[:120])
         print(f"   ⚠️ daily_state save: {e}")
-
 def _mark_stage1_done(sym, outcome=None, bar_date=None):
     _reset_daily_state_if_new_day()
     if bar_date is None:
@@ -884,7 +830,6 @@ def _mark_stage1_done(sym, outcome=None, bar_date=None):
                 'bar_date': str(bar_date or ''),
                 'outcome': safe_truncate(str(outcome), 200)
             }
-
 def _mark_stage1_failed(sym, reason="fetch_failed"):
     _reset_daily_state_if_new_day()
     with _state_lock:
@@ -901,22 +846,18 @@ def _mark_stage1_failed(sym, reason="fetch_failed"):
                 'bar_date': str(_expected_bar_date_for(sym) or ''),
                 'outcome': safe_truncate(f"failed_max_retries({n}): {reason}", 200)
             }
-
 def _is_already_scanned(sym):
     _reset_daily_state_if_new_day()
     with _state_lock:
         return sym in _daily_state['stage1_done']
-
 def _scanned_count():
     _reset_daily_state_if_new_day()
     with _state_lock:
         return len(_daily_state['stage1_done'])
-
 def _pending_retries_count():
     _reset_daily_state_if_new_day()
     with _state_lock:
         return len(_daily_state['stage1_failed'])
-
 def _record_stage1_fetch_diag(sym, source, reason, bars_count, last_bar_date, expected_date, fresh):
     with _state_lock:
         _daily_state['stage1_fetch_diag'][sym] = {
@@ -927,7 +868,6 @@ def _record_stage1_fetch_diag(sym, source, reason, bars_count, last_bar_date, ex
             'fresh': bool(fresh),
             'ts': datetime.now().isoformat(),
         }
-
 def _record_stage1_skipped(sym, reason):
     r = safe_truncate(str(reason), 200)
     with _state_lock:
@@ -936,18 +876,15 @@ def _record_stage1_skipped(sym, reason):
         _bridge_diag['stage1'].setdefault('skipped_this_cycle', {})[sym] = r
     except Exception:
         pass
-
 def _already_scanned_reason(sym):
     with _state_lock:
         m = _daily_state['stage1_meta'].get(sym)
     if m:
         return f"already_in_ledger ➔ {m.get('outcome', '?')}"
     return "already_in_ledger ➔ (النتيجة الأصلية غير مسجلة)"
-
 def _record_stage2_skipped(sym, reason):
     with _state_lock:
         _daily_state['stage2_skipped'][sym] = safe_truncate(str(reason), 200)
-
 def _record_stage4_executed(sym, price, ticket, qty=None, tp=None, atr=None,
                             fund_decision=None, news_sentiment=None, **extra):
     with _state_lock:
@@ -963,7 +900,6 @@ def _record_stage4_executed(sym, price, ticket, qty=None, tp=None, atr=None,
         entry.update(extra)
         _daily_state['stage4_executed'].append(entry)
     _save_daily_state()
-
 def _record_stage4_rejected(sym, reason, stage=None, price=None):
     try: price_v = float(price) if price is not None else None
     except Exception: price_v = None
@@ -974,7 +910,6 @@ def _record_stage4_rejected(sym, reason, stage=None, price=None):
             'ts': datetime.now().isoformat()
         })
     _save_daily_state()
-
 def _record_stage4_temporary(sym, reason):
     with _state_lock:
         _daily_state['stage4_temporary'].append({
@@ -982,7 +917,6 @@ def _record_stage4_temporary(sym, reason):
             'ts': datetime.now().isoformat()
         })
     _save_daily_state()
-
 def _record_stage2_rejected(sym, reason):
     with _state_lock:
         _daily_state['stage2_rejected'][sym] = safe_truncate(str(reason), 200)
@@ -991,7 +925,6 @@ def _record_stage2_rejected(sym, reason):
         if m and (str(reason).startswith('trend=') or str(reason).startswith('not_hot')):
             m['outcome'] = f"{reason} (يُعاد تقييمه عند الشمعة الجديدة)"
     _save_daily_state()
-
 def _record_stage3_removed(sym, reason, added_at=None):
     rec = {
         'sym': sym, 'reason': safe_truncate(str(reason), 200), 'added_at': added_at,
@@ -1005,7 +938,6 @@ def _record_stage3_removed(sym, reason, added_at=None):
     try: _bridge_diag['stage3']['removed'].append(dict(rec))
     except Exception: pass
     _save_daily_state()
-
 def _record_stage3_expired(sym):
     with _state_lock:
         _daily_state['stage3_expired'].append({
@@ -1013,16 +945,13 @@ def _record_stage3_expired(sym):
             'ts': datetime.now().isoformat()
         })
     _save_daily_state()
-
 def _record_stage3_gap(sym, reason):
     with _state_lock:
         _daily_state['stage3_gap'][sym] = safe_truncate(str(reason), 200)
     _save_daily_state()
-
 def _clear_stage3_gap(sym):
     with _state_lock:
         _daily_state['stage3_gap'].pop(sym, None)
-
 def _ledger_lookup(sym):
     _reset_daily_state_if_new_day()
     if sym in open_trades: return 'open_trade', 'open_trade'
@@ -1047,29 +976,23 @@ def _ledger_lookup(sym):
                 return None, None
             return 'scanned', _already_scanned_reason(sym)
     return None, None
-
 def _new_monitor_diag():
     return {'total': 0, 'still_up': 0, 'fresh_checked': 0, 'reversed': [], 'unverified': {},
             'promoted': [], 'restored': [], 'atr_fixed': []}
-
 def _expected_bar_date_for(sym):
     try: return last_completed_crypto_date() if _is_crypto(sym) else last_completed_trading_date()
     except Exception: return None
-
 def _consume_bounce(sym, why=""):
     bounce_watchlist.pop(sym, None)
     with _state_lock:
         _daily_state['stage3_bounce_details'].pop(sym, None)
     _save_daily_state()
-    print(f"   🧹 {sym}: أُغلقت إشارة الدخول ({why})")
-
+    print(f"    {sym}: أُغلقت إشارة الدخول ({why})")
 def _ledger_release_after_close(sym):
     with _state_lock:
         _ledger_forget_locked(sym)
     _save_daily_state()
-
 _FORGET_REASON_PREFIXES = ('trend_reversal', 'weak_trend', 'prep_expired', 'not_hot')
-
 def _remove_from_all_pipelines(sym, reason="unknown"):
     w = watchlist.pop(sym, None)
     bounce_watchlist.pop(sym, None)
@@ -1088,7 +1011,6 @@ def _remove_from_all_pipelines(sym, reason="unknown"):
         with _state_lock:
             _ledger_forget_locked(sym)
         _save_daily_state()
-
 def _fresh_trend_verdict(sym):
     is_crypto = _is_crypto(sym)
     try:
@@ -1114,7 +1036,6 @@ def _fresh_trend_verdict(sym):
         ind._cached_rank_info = _compute_smart_rank(sym, df, ind=ind)
         return 1, "ok", ind
     return -1, "ok", ind
-
 def _restore_one_watch(sym):
     try:
         is_crypto = _is_crypto(sym)
@@ -1151,15 +1072,13 @@ def _restore_one_watch(sym):
     except Exception as e:
         print(f"   ⚠️ restore_one_watch {sym}: {e}")
         return 'fail'
-
 def _sweep_remove(sym, reason, mon):
     with _state_lock:
         m = dict(_daily_state['monitor_meta'].get(sym) or {})
         since_ts = m.get('since_ts') or _daily_state['stage3_watchlist_added_at'].get(sym)
     _remove_from_all_pipelines(sym, reason)
     mon['reversed'].append({'sym': sym, 'reason': reason, 'ts': datetime.now().isoformat(), 'since_ts': since_ts})
-    print(f"   🚫 [Monitor] {sym}: {reason} ➔ أُزيل من قائمة التحضير")
-
+    print(f"    [Monitor] {sym}: {reason} ➔ أُزيل من قائمة التحضير")
 def _monitor_one(sym, mon):
     w = watchlist.get(sym)
     if w is not None:
@@ -1231,7 +1150,6 @@ def _monitor_one(sym, mon):
                 indicators[sym] = ind
                 _clear_stage3_gap(sym)
                 mon['promoted'].append(sym)
-
 def _backfill_open_trade_atr():
     fixed = []
     for sym, t in list(open_trades.items()):
@@ -1264,9 +1182,8 @@ def _backfill_open_trade_atr():
         except Exception as e:
             print(f"   ⚠️ backfill ATR {sym}: {e}")
     if fixed:
-        print(f"   🛡️ ATR مقدّر من الشموع وفُعّلت حمايات الخروج: {', '.join(fixed)}")
+        print(f"   ️ ATR مقدّر من الشموع وفُعّلت حمايات الخروج: {', '.join(fixed)}")
     return fixed
-
 def _permanent_monitor_sweep():
     mon = _bridge_diag.setdefault('monitor', _new_monitor_diag())
     for k, v in _new_monitor_diag().items():
@@ -1295,7 +1212,6 @@ def _permanent_monitor_sweep():
     print(f"   [Monitor] تحضير={mon['total']} نشط={mon['still_up']} (فُحص الآن {mon['fresh_checked']}) "
           f"انتهى={len(mon['reversed'])} تعذّر={len(mon['unverified'])} "
           f"رُقّي={len(mon['promoted'])} استُعيد={len(mon['restored'])}")
-
 def _adopt_orphan_position(sym, t):
     ticket = f"SYNC-{sym.replace('/', '-')}-{datetime.now(ET).strftime('%Y%m%d')}"
     sec = _resolve_unified_sector(sym)
@@ -1325,13 +1241,11 @@ def _adopt_orphan_position(sym, t):
         conn.close()
     except Exception as e:
         print(f"   ⚠️ adopt orphan {sym}: {e}")
-
 # ==============================================================================
 # PART 3 / 12: MARKET CALENDAR & COMPLETED BAR FILTERS (تقويم الجلسات والشموع)
 # ==============================================================================
 _trading_days_cache = {}
 _calendar_lock = threading.Lock()
-
 def _fetch_year_trading_days(year):
     with _calendar_lock:
         if year in _trading_days_cache:
@@ -1352,13 +1266,11 @@ def _fetch_year_trading_days(year):
             print(f"   ⚠️ تقويم {year}: {e}")
             _trading_days_cache[year] = None
             return None
-
 def is_trading_day_safe(d):
     days = _fetch_year_trading_days(d.year)
     if days is not None:
         return d in days
     return d.weekday() < 5
-
 def _is_regular_market_open(now=None):
     now = now or datetime.now(ET)
     if now.weekday() >= 5:
@@ -1367,7 +1279,6 @@ def _is_regular_market_open(now=None):
         return False
     mins = now.hour * 60 + now.minute
     return (9 * 60 + 30) <= mins < (16 * 60)
-
 def last_completed_trading_date(now=None):
     now = now or datetime.now(ET)
     minutes = now.hour * 60 + now.minute
@@ -1379,11 +1290,9 @@ def last_completed_trading_date(now=None):
             return d
         d -= timedelta(days=1)
     return d
-
 def last_completed_crypto_date(now=None):
     now = now or datetime.now(timezone.utc)
     return now.date() - timedelta(days=1)
-
 def filter_completed_bars(df, is_crypto=False):
     if df is None or df.empty or 'timestamp' not in df.columns:
         return df, None, False, "no_data"
@@ -1405,7 +1314,6 @@ def filter_completed_bars(df, is_crypto=False):
     if age_days != 0:
         return df_f, last_date, False, f"stale_{age_days}d"
     return df_f, last_date, True, "fresh"
-
 def _verify_last_bar_is_expected(df, is_crypto):
     if df is None or df.empty or 'timestamp' not in df.columns:
         return False, None, None
@@ -1417,7 +1325,6 @@ def _verify_last_bar_is_expected(df, is_crypto):
         last_d = last_ts.tz_convert('America/New_York').date()
         expected = last_completed_trading_date()
     return (last_d == expected), str(last_d), str(expected)
-
 # ==============================================================================
 # PART 4 / 12: BRIDGE DIAGNOSTICS & INTERACTIVE PINNED TELEGRAM (تيليجرام التفاعلي)
 # ==============================================================================
@@ -1426,7 +1333,6 @@ _prev_cycle_db = {}
 _manual_close_lock = threading.Lock()
 _tg_media_lock = threading.Lock()
 _tg_current_view = {'tab': 'main', 'page': 0}
-
 def _reset_bridge_diag(universe_size=0):
     global _bridge_diag
     old = _bridge_diag if isinstance(_bridge_diag, dict) else {}
@@ -1510,7 +1416,6 @@ def _reset_bridge_diag(universe_size=0):
         },
         'monitor': _new_monitor_diag(),
     }
-
 def _load_prev_cycle_from_db():
     global _prev_cycle_db
     try:
@@ -1529,9 +1434,7 @@ def _load_prev_cycle_from_db():
             }
     except Exception as e:
         print(f"   ⚠️ prev cycle load: {e}")
-
 _reset_bridge_diag()
-
 def safe_truncate(text, max_len=180):
     if not text: return ""
     text = str(text).strip()
@@ -1539,7 +1442,6 @@ def safe_truncate(text, max_len=180):
     cut = text[:max_len]
     if ' ' in cut: cut = cut.rsplit(' ', 1)[0]
     return cut.rstrip(' ,.;:-') + "…"
-
 def _split_message(message, limit=4000):
     chunks = []; cur = ""
     for line in str(message).split("\n"):
@@ -1552,7 +1454,6 @@ def _split_message(message, limit=4000):
             cur = line if not cur else cur + "\n" + line
     if cur: chunks.append(cur)
     return chunks or [""]
-
 def _send_telegram_ex(message, parse_mode="HTML", reply_markup=None, disable_notification=False):
     if not SIGNAL_CARD_ENABLED or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False, None
@@ -1595,14 +1496,12 @@ def _send_telegram_ex(message, parse_mode="HTML", reply_markup=None, disable_not
     except Exception as e:
         print(f"   ⚠️ Telegram: {e}")
         return False, None
-
 def send_telegram(message, parse_mode="HTML", reply_markup=None, disable_notification=False):
     ok, _ = _send_telegram_ex(
         message, parse_mode=parse_mode, reply_markup=reply_markup,
         disable_notification=disable_notification
     )
     return ok
-
 def _send_telegram_photo(image_path, caption="", parse_mode="HTML", reply_markup=None, disable_notification=True):
     if not SIGNAL_CARD_ENABLED or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False, None
@@ -1633,7 +1532,6 @@ def _send_telegram_photo(image_path, caption="", parse_mode="HTML", reply_markup
     except Exception as e:
         print(f"   ⚠️ Telegram sendPhoto: {e}")
         return False, None
-
 def _edit_telegram_media_photo(message_id, image_path, caption="", parse_mode="HTML", reply_markup=None):
     if not SIGNAL_CARD_ENABLED or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not message_id:
         return False, "disabled"
@@ -1669,7 +1567,6 @@ def _edit_telegram_media_photo(message_id, image_path, caption="", parse_mode="H
         return False, r.text[:160]
     except Exception as e:
         return False, str(e)[:120]
-
 def _edit_telegram_reply_markup(message_id, reply_markup):
     if not SIGNAL_CARD_ENABLED or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not message_id:
         return False
@@ -1686,7 +1583,6 @@ def _edit_telegram_reply_markup(message_id, reply_markup):
         return r.status_code == 200 or ("message is not modified" in r.text.lower())
     except Exception:
         return False
-
 def _pin_telegram_message(message_id, disable_notification=True):
     if not SIGNAL_CARD_ENABLED or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not message_id:
         return False
@@ -1705,7 +1601,6 @@ def _pin_telegram_message(message_id, disable_notification=True):
         return r.status_code == 200
     except Exception:
         return False
-
 def _delete_telegram_message(message_id):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not message_id:
         return False
@@ -1718,10 +1613,8 @@ def _delete_telegram_message(message_id):
         return r.status_code == 200
     except Exception:
         return False
-
 def _notify_urgent(msg):
-    send_telegram(f"🚨 <b>{_h(MODE_TAG)} تنبيه طارئ</b>\n{_h(safe_truncate(msg, 400))}", disable_notification=True)
-
+    send_telegram(f" <b>{_h(MODE_TAG)} تنبيه طارئ</b>\n{_h(safe_truncate(msg, 400))}", disable_notification=True)
 def _entry_dt_et(v):
     """وقت فتح الصفقة بتوقيت نيويورك (aware). السجلات القديمة المحفوظة بدون منطقة زمنية = توقيت السيرفر المحلي."""
     try:
@@ -1733,7 +1626,6 @@ def _entry_dt_et(v):
         return d.astimezone(ET)
     except Exception:
         return None
-
 def _format_duration(entry_iso):
     try:
         edt = _entry_dt_et(entry_iso)
@@ -1743,16 +1635,13 @@ def _format_duration(entry_iso):
         return f"{delta.days} يوم / {delta.seconds // 3600} ساعة"
     except Exception:
         return "غير معروف"
-
 def _fmt_qty(qty):
     try: q = float(qty)
     except Exception: return str(qty)
     if q < 1: return f"{q:.6f}".rstrip('0').rstrip('.') + " (كسري)"
     return f"{q:g}"
-
 _trade_seq_date = None
 _trade_seq = {}
-
 def generate_trade_id(ticker):
     global _trade_seq_date, _trade_seq
     today = datetime.now(ET).date()
@@ -1762,9 +1651,7 @@ def generate_trade_id(ticker):
     safe = ticker.replace("/", "-")
     _trade_seq[safe] = _trade_seq.get(safe, 0) + 1
     return f"TRD-{today.strftime('%Y%m%d')}-{safe}-{_trade_seq[safe]:02d}"
-
 _notified_tickets = set()
-
 def _notify_entry(ticker, ticket, entry_price, qty, tp_price,
                   profit_mode=None, mode_reason=None, levels_summary=None, ai_note=None):
     if not SIGNAL_CARD_ENABLED or ticket in _notified_tickets:
@@ -1774,27 +1661,25 @@ def _notify_entry(ticker, ticket, entry_price, qty, tp_price,
     sec_lbl = _resolve_unified_sector(ticker)
     if PROFIT_LOCK_ENABLED and profit_mode:
         lbl = (PROFIT_MODES.get(profit_mode) or {}).get('label', profit_mode)
-        mode_line = f"\n🎯 نظام الأرباح: <b>{_h(profit_mode)}</b> ({_h(lbl)})"
+        mode_line = f"\n نظام الأرباح: <b>{_h(profit_mode)}</b> ({_h(lbl)})"
         if mode_reason:
             mode_line += f" | {_h(mode_reason)}"
         if levels_summary:
-            mode_line += f"\n📊 المراحل: {_h(levels_summary)}"
+            mode_line += f"\n المراحل: {_h(levels_summary)}"
     else:
         mode_line = f"\nTP: {tp_price:.4f} ({tp_pct:+.2f}%)"
-    ai_line = f"\n🤖 الذكاء الاصطناعي: {_h(safe_truncate(ai_note, 110))}" if ai_note else ""
+    ai_line = f"\n الذكاء الاصطناعي: {_h(safe_truncate(ai_note, 110))}" if ai_note else ""
     send_telegram(
-        f"🟢 <b>{_h(MODE_TAG)} شراء</b>  <b>{_h(ticker)}</b> [{_h(sec_lbl)}]\n{_h(ticket)}\nسعر الشراء: {entry_price:.4f}\n"
+        f" <b>{_h(MODE_TAG)} شراء</b>  <b>{_h(ticker)}</b> [{_h(sec_lbl)}]\n{_h(ticket)}\nسعر الشراء: {entry_price:.4f}\n"
         f"الكمية: {_fmt_qty(qty)} | المبلغ: ${NOTIONAL_PER_TRADE:.2f}{mode_line}{ai_line}\n"
         f"⚠️ Hard Stop −{int(HARD_STOP_PCT * 100)}%",
         disable_notification=True
     )
-
 def _notify_no_entry(ticker, ticket, reason):
     if not SIGNAL_CARD_ENABLED or ticket in _notified_tickets:
         return
     _notified_tickets.add(ticket)
     send_telegram(f"❌ {_h(MODE_TAG)} لم يُفتح  <b>{_h(ticker)}</b>\n{_h(ticket)}\n{_h(reason)}", disable_notification=True)
-
 # ─── نظام الموافقة والرفض + القائمة التفاعلية جوه الرسالة المثبتة ───
 def _user_approve_symbol(sym):
     sym = str(sym or "").strip().upper()
@@ -1815,7 +1700,6 @@ def _user_approve_symbol(sym):
     if in_wl:
         return f"✅ تمت الموافقة على {sym}  سيدخل تلقائياً عند إشارة الدخول"
     return f"✅ تم السماح لـ {sym}"
-
 def _user_reject_symbol(sym):
     sym = str(sym or "").strip().upper()
     if not sym:
@@ -1833,7 +1717,6 @@ def _user_reject_symbol(sym):
     _remove_from_all_pipelines(sym, "user_rejected_telegram")
     _save_daily_state()
     return f"❌ تم رفض {sym} وإزالته من مرشحي هذه الشمعة"
-
 def _get_candidates_snapshot():
     with _state_lock:
         ds_snap = copy.deepcopy(_daily_state)
@@ -1871,7 +1754,6 @@ def _get_candidates_snapshot():
         })
     items.sort(key=lambda x: (0 if x['ready_now'] else 1, x['ai_prio'], x['ai_rank'], -x['rank_score'], x['added_at'], x['sym']))
     return items
-
 def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=None, page=0, confirm_close_sym=None):
     if cand_items is None:
         cand_items = _get_candidates_snapshot()
@@ -1881,11 +1763,9 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
                 ((float(t.get('last_price') or t.get('last_bar_close') or t.get('entry') or 0) / float(t.get('entry') or 1)) - 1.0) * 100.0
                 if float(t.get('entry') or 0) > 0 else 0.0
             )} for s, t in open_trades.items() if float(t.get('qty_remaining') or 0) > 0]
-
     n_cand = len(cand_items)
     n_open = len(open_items)
     rows = []
-
     if active_tab == "candidates" and cand_items:
         per_page = 7
         max_p = max(0, (n_cand - 1) // per_page)
@@ -1907,7 +1787,6 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
             if page < max_p:
                 nav_p.append({"text": "التالي ▶️", "callback_data": f"tab:candidates:{page + 1}"})
             rows.append(nav_p)
-
     elif active_tab == "open" and open_items:
         if confirm_close_sym:
             rows.append([
@@ -1922,7 +1801,7 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
             for it in chunk:
                 s = it['ticker']
                 pct = float(it.get('unrealized_pct') or 0.0)
-                em = "🟢" if pct >= 0 else "🔴"
+                em = "" if pct >= 0 else ""
                 rows.append([
                     {"text": f"{em} إغلاق يدوي {s} ({pct:+.2f}%)", "callback_data": f"pin_close_ask:{s}:{page}"}
                 ])
@@ -1934,13 +1813,11 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
                 if page < max_p:
                     nav_p.append({"text": "التالي ▶️", "callback_data": f"tab:open:{page + 1}"})
                 rows.append(nav_p)
-
     # شريط التبويبات الرئيسي الثابت دائماً
-    lbl_main = " 📊 مؤشر الأداء " if active_tab == "main" else "📊 مؤشر الأداء"
-    lbl_sec  = " 🧭 القطاعات "   if active_tab == "sectors" else "🧭 القطاعات (الأقوى➔الأضعف)"
-    lbl_cand = f" 🎯 المرشحون ({n_cand}) " if active_tab == "candidates" else f"🎯 المرشحون ({n_cand})"
-    lbl_open = f" 📂 المفتوحة ({n_open}) "  if active_tab == "open" else f"📂 المفتوحة ({n_open})"
-
+    lbl_main = "  مؤشر الأداء " if active_tab == "main" else " مؤشر الأداء"
+    lbl_sec  = "  القطاعات "   if active_tab == "sectors" else " القطاعات (الأقوى➔الأضعف)"
+    lbl_cand = f"  المرشحون ({n_cand}) " if active_tab == "candidates" else f" المرشحون ({n_cand})"
+    lbl_open = f"  المفتوحة ({n_open}) "  if active_tab == "open" else f" المفتوحة ({n_open})"
     rows.append([
         {"text": lbl_main, "callback_data": "tab:main:0"},
         {"text": lbl_sec,  "callback_data": "tab:sectors:0"},
@@ -1949,16 +1826,15 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
         {"text": lbl_cand, "callback_data": "tab:candidates:0"},
         {"text": lbl_open, "callback_data": "tab:open:0"},
     ])
-    lbl_log = " 📜 السجل " if active_tab == "log" else "📜 السجل"
+    lbl_log = "  السجل " if active_tab == "log" else " السجل"
     rows.append([
         {"text": lbl_log, "callback_data": "tab:log:0"},
-        {"text": "🔄 تحديث فوري الآن", "callback_data": "tab:refresh:0"},
+        {"text": " تحديث فوري الآن", "callback_data": "tab:refresh:0"},
     ])
     rows.append([
-        {"text": "🏦 كشف Alpaca الرسمي (5)", "callback_data": "alpaca_stmt"},
+        {"text": " كشف Alpaca الرسمي (5)", "callback_data": "alpaca_stmt"},
     ])
     return {"inline_keyboard": rows}
-
 def notify_tomorrow_candidates(syms):
     """تحديث زر عدد المرشحين في الرسالة المثبتة بصمت دون إرسال رسائل جديدة أو مزاحمة التثبيت."""
     try:
@@ -1975,7 +1851,6 @@ def notify_tomorrow_candidates(syms):
                 _edit_telegram_reply_markup(perf_id, kb)
     except Exception as e:
         print(f"   ⚠️ notify_tomorrow_candidates markup: {e}")
-
 def _trade_open_status_label(t):
     pm = str(t.get('profit_mode') or 'BAL')[:3]
     if t.get('profit_stage2_sold'):
@@ -1993,15 +1868,14 @@ def _trade_open_status_label(t):
         return f"Rule2 [{pm}]"
     bars = int(t.get('bars_held') or 0)
     return f"Hold {bars}/{GRACE_PERIOD_BARS}b [{pm}]"
-
 def _build_telegram_status_report():
-    lines = [f"📊 <b>{_h(MODE_TAG)} التقرير الفوري (أمر 1)</b>", ""]
+    lines = [f" <b>{_h(MODE_TAG)} التقرير الفوري (أمر 1)</b>", ""]
     with _trades_lock:
         ot = list(open_trades.items())
     _pos_map_r = _alpaca_positions_map()
     _tracked_syms = set(s for s, _ in ot)
     _untracked = [(s, pm) for s, pm in _pos_map_r.items() if pm['qty'] > 0 and s not in _tracked_syms]
-    lines.append(f"📂 <b>الصفقات المفتوحة: {len(ot) + len(_untracked)}/{_cap_txt()}</b> <i>(الأسعار والأرباح من Alpaca)</i>")
+    lines.append(f" <b>الصفقات المفتوحة: {len(ot) + len(_untracked)}/{_cap_txt()}</b> <i>(الأسعار والأرباح من Alpaca)</i>")
     if ot or _untracked:
         for sym, t in ot[:25]:
             entry = float(t.get('entry') or 0)
@@ -2018,7 +1892,7 @@ def _build_telegram_status_report():
                 pnl_usd = (px - entry) * qty if entry > 0 else 0.0
             sec_lbl = t.get('sector') or _resolve_unified_sector(sym)
             st_lbl = _trade_open_status_label(t)
-            em = "🟢" if pnl_pct >= 0 else "🔴"
+            em = "" if pnl_pct >= 0 else ""
             lines.append(
                 f"  {em} <b>{_h(sym)}</b> [{_h(sec_lbl)}]: {pnl_pct:+.2f}% (${pnl_usd:+.2f}) | "
                 f"{entry:.2f}➔{px:.2f} | {_h(st_lbl)}"
@@ -2028,7 +1902,7 @@ def _build_telegram_status_report():
         for sym, pm in _untracked[:25]:
             _cost = pm['avg'] * pm['qty']
             _pct = (pm['upl'] / _cost * 100.0) if _cost > 0 else 0.0
-            _em = "🟢" if pm['upl'] >= 0 else "🔴"
+            _em = "" if pm['upl'] >= 0 else ""
             lines.append(
                 f"  {_em} <b>{_h(sym)}</b> [{_h(_resolve_unified_sector(sym))}]: {_pct:+.2f}% (${pm['upl']:+.2f}) | "
                 f"{pm['avg']:.2f}➔{pm['px']:.2f} | ⚠️ مركز في Alpaca غير محمّل في ذاكرة البوت"
@@ -2037,7 +1911,7 @@ def _build_telegram_status_report():
         lines.append("  لا توجد صفقات مفتوحة حالياً.")
     lines.append("")
     wl = sorted(list(watchlist.keys()))
-    lines.append(f"🔭 <b>المرشحون في المراقبة (Watchlist): {len(wl)}</b>")
+    lines.append(f" <b>المرشحون في المراقبة (Watchlist): {len(wl)}</b>")
     if wl:
         with _state_lock:
             ds_snap = copy.deepcopy(_daily_state)
@@ -2046,7 +1920,7 @@ def _build_telegram_status_report():
             ai = ai_plan.get(s) if isinstance(ai_plan.get(s), dict) else None
             ai_tag = ""
             if ai:
-                ai_tag = f" | 🤖 #{ai.get('ai_rank', '?')} {ai.get('decision', '')}"
+                ai_tag = f" |  #{ai.get('ai_rank', '?')} {ai.get('decision', '')}"
             lines.append(f"   <b>{_h(s)}</b> [{_h(_resolve_unified_sector(s))}]  {_prep_badge(_sym_prep_state(ds_snap, s))}{_h(ai_tag)}")
         if len(wl) > 20:
             lines.append(f"  ... و {len(wl) - 20} أسهم أخرى")
@@ -2062,22 +1936,41 @@ def _build_telegram_status_report():
     except Exception as e:
         lines.append(f"⚠️ تعذّر سحب أرقام Alpaca الرسمية: {_h(str(e)[:120])}")
     lines.append("")
-    lines.append("📒 <i>إحصائيات البوت الداخلية للتحليل فقط  الأرقام الرسمية هي أرقام Alpaca أعلاه (أمر 5)</i>")
+    lines.append(" <i>إحصائيات البوت الداخلية للتحليل فقط  الأرقام الرسمية هي أرقام Alpaca أعلاه (أمر 5)</i>")
     lines.append(build_performance_report())
     return "\n".join(lines)
-
 def _send_open_trades_menu():
-    """أمر 2: عرض الصفقات المفتوحة مع أزرار إغلاق يدوي لكل صفقة."""
-    with _trades_lock:
-        ot = [(sym, dict(t)) for sym, t in open_trades.items() if float(t.get('qty_remaining') or 0) > 0]
-    if not ot:
-        send_telegram(f"📭 <b>{_h(MODE_TAG)} الصفقات المفتوحة (أمر 2)</b>\nلا توجد صفقات مفتوحة حالياً.")
-        return
+    """أمر 2: عرض الصفقات المفتوحة مع أزرار إغلاق يدوي. Alpaca هو المرجع (v019.33)."""
+    # 1) اسأل Alpaca أولاً
+    pos_map = _alpaca_positions_map()
+    alpaca_syms = {s for s, p in pos_map.items() if p['qty'] > 0}
 
+    # 2) لو فيه مركز في Alpaca غير متتبَّع في الذاكرة -> زامنه الآن قبل العرض
+    with _trades_lock:
+        _tracked = set(open_trades.keys())
+    if alpaca_syms - _tracked:
+        try:
+            sync_open_trades_from_alpaca()
+        except Exception as e:
+            print(f"   ⚠️ open-menu sync: {e}")
+
+    with _trades_lock:
+        ot = [(sym, dict(t)) for sym, t in open_trades.items()
+              if float(t.get('qty_remaining') or 0) > 0 and sym in alpaca_syms]
+
+    if not ot:
+        if alpaca_syms:
+            send_telegram(
+                f" <b>{_h(MODE_TAG)} الصفقات المفتوحة (أمر 2)</b>\n"
+                f"⚠️ Alpaca فيه مراكز ({_h(', '.join(sorted(alpaca_syms)))}) لكن البوت فشل في تحميلها.\n"
+                f"أرسل 1 للتقرير الفوري أو أعد تشغيل البوت.")
+        else:
+            send_telegram(f" <b>{_h(MODE_TAG)} الصفقات المفتوحة (أمر 2)</b>\nلا توجد صفقات مفتوحة حالياً في Alpaca.")
+        return
     for idx in range(0, len(ot), 15):
         batch = ot[idx:idx + 15]
         lines = [
-            f"📂 <b>{_h(MODE_TAG)} الصفقات المفتوحة ({len(ot)}/{_cap_txt()})  أمر 2</b>",
+            f" <b>{_h(MODE_TAG)} الصفقات المفتوحة ({len(ot)}/{_cap_txt()})  أمر 2</b>  <i>(الأسعار من Alpaca)</i>",
             "<i>اضغط على زر أي رمز لإغلاقه يدوياً (سيُطلب منك التأكيد):</i>",
             ""
         ]
@@ -2085,24 +1978,27 @@ def _send_open_trades_menu():
         for sym, t in batch:
             entry = float(t.get('entry') or 0)
             qty = float(t.get('qty_remaining') or 0)
-            live = t.get('last_price')
-            lts = t.get('last_price_ts')
-            if live and lts and (time.time() - float(lts)) <= 60:
-                px = float(live)
+            pm = pos_map.get(sym)
+            if pm and pm['qty'] > 0 and pm['px'] > 0:
+                px = pm['px']
+                entry = pm['avg'] or entry
+                qty = pm['qty']
+                pnl_usd = _truth_unrealized(sym, px, entry, qty, pos_map)
+                pnl_pct = (pnl_usd / (entry * qty) * 100.0) if entry * qty > 0 else 0.0
             else:
+                live = t.get('last_price')
                 px = float(_get_latest_price(sym) or live or t.get('last_bar_close') or entry)
-            pnl_pct = (px / entry - 1.0) * 100.0 if (entry > 0 and px > 0) else 0.0
-            pnl_usd = (px - entry) * qty if (entry > 0 and px > 0) else 0.0
+                pnl_pct = (px / entry - 1.0) * 100.0 if (entry > 0 and px > 0) else 0.0
+                pnl_usd = (px - entry) * qty if (entry > 0 and px > 0) else 0.0
             sign_em = "🟢" if pnl_pct >= 0 else "🔴"
             lines.append(
                 f"{sign_em} <b>{_h(sym)}</b> | {pnl_pct:+.2f}% (${pnl_usd:+.2f}) | "
                 f"دخول {entry:.4f} ➔ {px:.4f} | كمية {_fmt_qty(qty)} | {_h(_mode_of(t))}"
             )
             keyboard.append([
-                {"text": f"🔴 إغلاق {sym} ({pnl_pct:+.2f}%)", "callback_data": f"close_ask:{sym}"}
+                {"text": f"{sign_em} إغلاق {sym} ({pnl_pct:+.2f}%)", "callback_data": f"close_ask:{sym}"}
             ])
         send_telegram("\n".join(lines), reply_markup={"inline_keyboard": keyboard})
-
 def _ask_close_confirmation(sym):
     sym = str(sym or "").strip().upper()
     with _trades_lock:
@@ -2127,7 +2023,6 @@ def _ask_close_confirmation(sym):
         {"text": "↩️ إلغاء",             "callback_data": f"close_cancel:{sym}"}
     ]]}
     send_telegram(msg, reply_markup=kb)
-
 def _manual_close_trade_from_telegram(sym, silent_only=False, refresh_pinned_open=False, page=0):
     lk = _trade_lock(sym)
     if not lk.acquire(timeout=30):
@@ -2140,7 +2035,6 @@ def _manual_close_trade_from_telegram(sym, silent_only=False, refresh_pinned_ope
                                             refresh_pinned_open=refresh_pinned_open, page=page)
     finally:
         lk.release()
-
 def _manual_close_trade_unlocked(sym, silent_only=False, refresh_pinned_open=False, page=0):
     sym = str(sym or "").strip().upper()
     if not _is_crypto(sym) and not _is_regular_market_open():
@@ -2193,7 +2087,6 @@ def _manual_close_trade_unlocked(sym, silent_only=False, refresh_pinned_open=Fal
             if not silent_only:
                 send_telegram(f"❌ <b>{_h(MODE_TAG)} خطأ أثناء إغلاق {_h(sym)}</b>: {_h(str(e)[:150])}", disable_notification=True)
             return False
-
 def _tg_answer_callback(callback_id, text="", show_alert=False):
     if not TELEGRAM_BOT_TOKEN or not callback_id:
         return
@@ -2209,13 +2102,10 @@ def _tg_answer_callback(callback_id, text="", show_alert=False):
         )
     except Exception:
         pass
-
 _TG_ADMIN_KV = "tg_admin_ids"
 _tg_admin_lock = threading.Lock()
-
 def _tg_target_chat():
     return str(TELEGRAM_CHAT_ID).strip().strip('"').strip("'")
-
 def _tg_admin_ids():
     """المشرفون = TELEGRAM_ADMIN_IDS في .env + المشرف المحفوظ دائماً في قاعدة البيانات + صاحب المحادثة الخاصة."""
     ids = set(TELEGRAM_ADMIN_IDS)
@@ -2229,12 +2119,10 @@ def _tg_admin_ids():
     if tc.isdigit():      # محادثة خاصة مع البوت: صاحبها هو المشرف تلقائياً
         ids.add(tc)
     return ids
-
 def _tg_user_label(obj):
     u = (obj or {}).get("from") or {}
     name = " ".join(x for x in [u.get("first_name"), u.get("last_name")] if x) or u.get("username") or ""
     return f"{name} (ID {u.get('id', '?')})".strip()
-
 def _is_tg_admin(obj):
     """يعمل مع الزر (callback_query) ومع الرسالة النصية. المشرف يُعرَف من رقم حسابه في تيليجرام
     فلا يُسأل أبداً؛ وإذا لم يوجد أي مشرف مسجل يُحفظ أول شخص يتفاعل مع البوت مشرفاً دائماً."""
@@ -2253,7 +2141,7 @@ def _is_tg_admin(obj):
             _kv_set(_TG_ADMIN_KV, uid)
             try:
                 send_telegram(
-                    f"👑 <b>تم تسجيلك مشرفاً دائماً للبوت</b>: {_h(_tg_user_label(obj))}\n"
+                    f" <b>تم تسجيلك مشرفاً دائماً للبوت</b>: {_h(_tg_user_label(obj))}\n"
                     f"كل الأزرار والأوامر مفتوحة لك من الآن بدون أي سؤال.",
                     disable_notification=True
                 )
@@ -2261,13 +2149,11 @@ def _is_tg_admin(obj):
                 pass
             return True
     return False
-
 def start_telegram_listener():
     if not (TELEGRAM_LISTENER_ENABLED and SIGNAL_CARD_ENABLED and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         print("   ⚠️ Telegram listener معطّل: تأكد من TELEGRAM_BOT_TOKEN و TELEGRAM_CHAT_ID")
         return
     target_chat = str(TELEGRAM_CHAT_ID).strip().strip('"').strip("'")
-
     def loop():
         try:
             requests.get(
@@ -2276,7 +2162,6 @@ def start_telegram_listener():
             )
         except Exception:
             pass
-
         offset = None
         try:
             r0 = requests.get(
@@ -2291,7 +2176,6 @@ def start_telegram_listener():
                 print(f"   ⚠️ Telegram init getUpdates {r0.status_code}: {r0.text[:150]}")
         except Exception as e:
             print(f"   ⚠️ Telegram init error: {e}")
-
         while True:
             try:
                 params = {"timeout": TELEGRAM_POLL_TIMEOUT_SEC, "allowed_updates": json.dumps(["message", "channel_post", "callback_query"])}
@@ -2315,13 +2199,11 @@ def start_telegram_listener():
                             print(f"   ℹ️ [TG] تجاهل زر من chat_id مختلف: {chat_id}")
                             continue
                         data = str(cq.get("data") or "")
-
                         # ─── كشف حساب Alpaca الرسمي ───
                         if data == "alpaca_stmt":
                             _tg_answer_callback(cq.get("id"), "جاري سحب الكشف الرسمي من Alpaca...")
                             threading.Thread(target=send_alpaca_statement, daemon=True).start()
                             continue
-
                         # ─── التبديل بين تبويبات الرسالة المثبتة التفاعلية ───
                         if data.startswith("tab:"):
                             parts = data.split(":")
@@ -2345,7 +2227,6 @@ def start_telegram_listener():
                                     daemon=True
                                 ).start()
                             continue
-
                         # ─── موافقة / رفض مرشح من داخل الرسالة المثبتة ───
                         if data.startswith("pin_app:") or data.startswith("approve:"):
                             if not _is_tg_admin(cq):
@@ -2362,7 +2243,6 @@ def start_telegram_listener():
                                 daemon=True
                             ).start()
                             continue
-
                         if data.startswith("pin_rej:") or data.startswith("reject:"):
                             if not _is_tg_admin(cq):
                                 _tg_answer_callback(cq.get("id"), "الموافقة والرفض متاحان للمشرف فقط", show_alert=True)
@@ -2378,7 +2258,6 @@ def start_telegram_listener():
                                 daemon=True
                             ).start()
                             continue
-
                         # ─── إغلاق يدوي من داخل الرسالة المثبتة ───
                         if data.startswith("pin_close_ask:"):
                             if not _is_tg_admin(cq):
@@ -2394,7 +2273,6 @@ def start_telegram_listener():
                                 daemon=True
                             ).start()
                             continue
-
                         if data.startswith("pin_close_ok:"):
                             if not _is_tg_admin(cq):
                                 _tg_answer_callback(cq.get("id"), "الإغلاق متاح للمشرف فقط", show_alert=True)
@@ -2418,7 +2296,6 @@ def start_telegram_listener():
                                 daemon=True
                             ).start()
                             continue
-
                         # ─── أزرار أمر 2 الكلاسيكية ───
                         if data.startswith("close_ask:"):
                             if not _is_tg_admin(cq):
@@ -2439,7 +2316,6 @@ def start_telegram_listener():
                             _tg_answer_callback(cq.get("id"), f"تم إلغاء إغلاق {sym}")
                             send_telegram(f"↩️ تم إلغاء إغلاق <b>{_h(sym)}</b>.", disable_notification=True)
                         continue
-
                     msg = upd.get("message") or upd.get("channel_post")
                     if not msg:
                         continue
@@ -2452,22 +2328,19 @@ def start_telegram_listener():
                         continue
                     if not _tg_admin_ids():
                         _is_tg_admin(msg)   # أول من يتفاعل يُسجَّل مشرفاً دائماً
-
                     # 5) رقم 5 -> كشف حساب Alpaca الرسمي (المرجع الوحيد للأرقام)
                     if txt.lower() in ("5", "٥", "/5", "/statement", "/alpaca", "كشف", "/كشف"):
                         threading.Thread(target=send_alpaca_statement, daemon=True).start()
                         continue
-
                     # من أنا؟ (يعرض رقمك وهل أنت مشرف)
                     if txt.lower() in ("/whoami", "/admin", "/id", "مين انا", "مين أنا"):
                         _adm = _is_tg_admin(msg)
                         send_telegram(
-                            f"🪪 {_h(_tg_user_label(msg))}\n"
-                            + ("👑 أنت مشرف البوت: كل الأزرار والأوامر مفتوحة لك." if _adm else "👤 أنت مشاهد فقط (العرض والتقارير)."),
+                            f" {_h(_tg_user_label(msg))}\n"
+                            + (" أنت مشرف البوت: كل الأزرار والأوامر مفتوحة لك." if _adm else " أنت مشاهد فقط (العرض والتقارير)."),
                             disable_notification=True
                         )
                         continue
-
                     # 1) رقم 1 -> التقرير الفوري نصياً
                     if txt.lower() in ("1", "١", "/1", "/report", "/status"):
                         try:
@@ -2475,7 +2348,6 @@ def start_telegram_listener():
                         except Exception as e:
                             print(f"   ⚠️ Telegram report error: {e}")
                         continue
-
                     # 2) رقم 2 -> الصفقات المفتوحة + أزرار الإغلاق اليدوي
                     if txt.lower() in ("2", "٢", "/2", "/open", "/positions", "/close"):
                         try:
@@ -2483,7 +2355,6 @@ def start_telegram_listener():
                         except Exception as e:
                             print(f"   ⚠️ Telegram open trades error: {e}")
                         continue
-
                     # 3) رقم 3 -> لقطة فورية للمحفظة + إرسال وتثبيت مؤشر الأداء التفاعلي في أعلى القناة
                     if txt.lower() in ("3", "٣", "/3", "/perf", "/chart", "/dashboard"):
                         try:
@@ -2495,7 +2366,6 @@ def start_telegram_listener():
                         except Exception as e:
                             print(f"   ⚠️ Telegram dashboard error: {e}")
                         continue
-
                     # 3b) رقم 4 -> سجل القرارات (رسالة + تبويب السجل في المثبتة)
                     if txt.lower() in ("4", "٤", "/4", "/log", "/سجل", "سجل"):
                         try:
@@ -2508,7 +2378,6 @@ def start_telegram_listener():
                         except Exception as e:
                             print(f"   ⚠️ Telegram log error: {e}")
                         continue
-
                     # 4) أوامر الموافقة أو الرفض بالاسم
                     m_app = re.fullmatch(r"(?:موافق|اوافق|أوافق|قبول|approve)\s+([A-Za-z]{1,5})", txt, flags=re.IGNORECASE)
                     if m_app:
@@ -2517,7 +2386,6 @@ def start_telegram_listener():
                             continue
                         send_telegram(_user_approve_symbol(m_app.group(1)), disable_notification=True)
                         continue
-
                     m_rej = re.fullmatch(r"(?:رفض|ارفض|أرفض|الغاء|إلغاء|reject)\s+([A-Za-z]{1,5})", txt, flags=re.IGNORECASE)
                     if m_rej:
                         if not _is_tg_admin(msg):
@@ -2525,16 +2393,13 @@ def start_telegram_listener():
                             continue
                         send_telegram(_user_reject_symbol(m_rej.group(1)), disable_notification=True)
                         continue
-
                     # 5) أي شيء آخر -> صمت تام
                     continue
             except Exception as e:
                 print(f"   ⚠️ Telegram listener error: {e}")
                 time.sleep(5)
-
     threading.Thread(target=loop, daemon=True).start()
-    print("   👂 Telegram listener started (لوحة مؤشر الأداء التفاعلية المثبتة + أمر 1/2/3 + موافق/رفض)")
-
+    print("    Telegram listener started (لوحة مؤشر الأداء التفاعلية المثبتة + أمر 1/2/3 + موافق/رفض)")
 # ==============================================================================
 # PART 5 / 12: EXIT LOGGING, EQUITY SNAPSHOTS & PERFORMANCE DATA COLLECTOR
 # ==============================================================================
@@ -2543,13 +2408,11 @@ PERF_REPORT_HOUR_ET = 16
 PERF_REPORT_MINUTE_ET = 30
 PERF_MIN_TRADES_RELIABLE = 30
 _EXIT_GROUPS = ('MANUAL', 'NEWS', 'TIME STOP', 'HARD STOP', 'PROFIT LOCK', 'BREAK-EVEN', 'TRAILING', 'RULE2', 'SAFETY', 'TP')
-
 def _exit_group(reason):
     r = str(reason or '').upper()
     for g in _EXIT_GROUPS:
         if g in r: return g
     return 'OTHER'
-
 def _record_exit(ticker, t, reason, exit_price, qty_sold, is_full_close):
     try:
         entry = float(t.get('entry') or 0); px = float(exit_price or 0); q = float(qty_sold or 0)
@@ -2578,7 +2441,6 @@ def _record_exit(ticker, t, reason, exit_price, qty_sold, is_full_close):
             conn.close()
     except Exception as e:
         print(f"   ⚠️ record_exit {ticker}: {e}")
-
 def _perf_collect(conn):
     rows = conn.execute('''SELECT e.id, e.trade_id, e.ticker, e.exit_time, e.entry_price, e.qty_sold, e.pnl_usd, e.reason, a.status
                            FROM trade_exits e LEFT JOIN trades_audit a ON a.trade_id = e.trade_id ORDER BY e.id''').fetchall()
@@ -2591,7 +2453,6 @@ def _perf_collect(conn):
         d['last_exit'] = ts
         d['reason'] = reason
     return trades
-
 def _perf_summary(items):
     n = len(items)
     wins = [x['pnl'] for x in items if x['pnl'] > 0]
@@ -2607,7 +2468,6 @@ def _perf_summary(items):
         best=(max(x['pnl'] for x in items) if items else 0.0),
         worst=(min(x['pnl'] for x in items) if items else 0.0)
     )
-
 def _perf_lines(title, s):
     if s['n'] == 0:
         return [f"<b>{title}</b>: لا صفقات مغلقة"]
@@ -2619,7 +2479,6 @@ def _perf_lines(title, s):
         f"   أفضل ${s['best']:+.2f} | أسوأ ${s['worst']:+.2f}"
     ]
     return L
-
 def _alpaca_open_summary():
     """عدد المراكز المفتوحة والربح العائم من Alpaca مباشرة (None لو تعذّر الجلب)."""
     try:
@@ -2653,7 +2512,7 @@ def build_performance_report():
     d7 = (today - timedelta(days=6)).isoformat()
     def since(items, d): return [x for x in items if str(x['last_exit'])[:10] >= d]
     s_all = _perf_summary(closed)
-    L = [f"📊 <b>{_h(MODE_TAG)} تقرير الأداء  {d0}</b>", ""]
+    L = [f" <b>{_h(MODE_TAG)} تقرير الأداء  {d0}</b>", ""]
     L += _perf_lines("اليوم", _perf_summary(since(closed, d0)))
     L += _perf_lines("آخر 7 أيام", _perf_summary(since(closed, d7)))
     L += _perf_lines("الإجمالي", s_all)
@@ -2677,7 +2536,6 @@ def build_performance_report():
     if s_all['n'] < PERF_MIN_TRADES_RELIABLE:
         L.append(f"⚠️ العينة صغيرة ({s_all['n']} < {PERF_MIN_TRADES_RELIABLE} صفقة): لا تعتمد على النسب قبل زيادة العدد")
     return "\n".join(L)
-
 def _kv_get(k):
     try:
         conn = sqlite3.connect(DB_NAME, timeout=10)
@@ -2686,7 +2544,6 @@ def _kv_get(k):
         return r[0] if r else None
     except Exception:
         return None
-
 def _kv_set(k, v):
     try:
         conn = sqlite3.connect(DB_NAME, timeout=10)
@@ -2697,10 +2554,8 @@ def _kv_set(k, v):
             conn.close()
     except Exception:
         pass
-
 def _plain(msg):
     return _html.unescape(re.sub(r"<[^>]+>", "", msg))
-
 def start_daily_performance_report():
     if not PERF_REPORT_ENABLED:
         return
@@ -2721,7 +2576,6 @@ def start_daily_performance_report():
             time.sleep(60)
     threading.Thread(target=loop, daemon=True).start()
     print(f"    daily performance report scheduled ({PERF_REPORT_HOUR_ET:02d}:{PERF_REPORT_MINUTE_ET:02d} ET)")
-
 def _notify_exit(ticker, t, reason, exit_price, qty_sold, is_full_close):
     _record_exit(ticker, t, reason, exit_price, qty_sold, is_full_close)
     if not SIGNAL_CARD_ENABLED:
@@ -2741,7 +2595,7 @@ def _notify_exit(ticker, t, reason, exit_price, qty_sold, is_full_close):
         close_type = "إغلاق كامل" if is_full_close else "إغلاق جزئي"
         sec_lbl = t.get('sector') or _resolve_unified_sector(ticker)
         send_telegram(
-            f"🔔 <b>{_h(MODE_TAG)} {close_type}</b>  <b>{_h(ticker)}</b> [{_h(sec_lbl)}]\n{_h(ticket)}\n"
+            f" <b>{_h(MODE_TAG)} {close_type}</b>  <b>{_h(ticker)}</b> [{_h(sec_lbl)}]\n{_h(ticket)}\n"
             f"{result_txt} ({pnl_pct:+.2f}% | ${pnl_usd:+.2f})\n"
             f"⏱ {_format_duration(entry_iso)} | شموع: {t.get('bars_held', 0)}/{GRACE_PERIOD_BARS}\n"
             f"السعر: {entry:.4f} ➜ {exit_price:.4f}\n"
@@ -2751,7 +2605,6 @@ def _notify_exit(ticker, t, reason, exit_price, qty_sold, is_full_close):
         )
     except Exception as e:
         print(f"   ⚠️ notify_exit {ticker}: {e}")
-
 # ─── لقطات المحفظة وجامع بيانات مؤشر الأداء الحقيقي (الشفافية الكاملة) ───
 def _get_qqq_snapshot_price():
     try:
@@ -2767,7 +2620,6 @@ def _get_qqq_snapshot_price():
     except Exception:
         pass
     return None
-
 def _compute_live_account_breakdown():
     acct = _get_account_snapshot(force=True)
     reserve = max(float(MIN_CASH_RESERVE_USD), round(float(NOTIONAL_PER_TRADE) * float(MIN_CASH_RESERVE_PCT), 4))
@@ -2831,7 +2683,7 @@ def _alpaca_reconcile(open_items, pos_map):
             issues.append(f"{sym}: كمية البوت {float(it['qty_rem']):.4f} ≠ Alpaca {pm['qty']:.4f}")
     return issues
 # ==============================================================================
-# 🏦 كشف حساب Alpaca الرسمي  المرجع الوحيد للأرقام (أمر 5 / زر 🏦 في الرسالة المثبتة)
+#  كشف حساب Alpaca الرسمي  المرجع الوحيد للأرقام (أمر 5 / زر  في الرسالة المثبتة)
 # كل الأرقام هنا مسحوبة مباشرة من Alpaca API: الحساب، المراكز، التنفيذات، الإيداعات/السحوبات
 # ==============================================================================
 ALPACA_API_BASE = "https://api.alpaca.markets" if IS_LIVE else "https://paper-api.alpaca.markets"
@@ -2841,7 +2693,6 @@ ALPACA_STMT_CACHE_SEC = 300
 ALPACA_STMT_CSV_FILE = f"alpaca_statement_{MODE_SUFFIX}.csv"
 _alpaca_stmt_lock = threading.Lock()
 _alpaca_stmt_cache = {'ts': 0.0, 'data': None}
-
 def _alpaca_rest_get(path, params=None, timeout=20):
     r = requests.get(
         f"{ALPACA_API_BASE}{path}", params=params or {}, timeout=timeout,
@@ -2850,7 +2701,6 @@ def _alpaca_rest_get(path, params=None, timeout=20):
     if r.status_code != 200:
         raise RuntimeError(f"Alpaca {path} {r.status_code}: {r.text[:150]}")
     return r.json()
-
 def _alpaca_activities(types, max_pages=60):
     out = []
     token = None
@@ -2868,7 +2718,6 @@ def _alpaca_activities(types, max_pages=60):
         if not token:
             break
     return out
-
 def _act_dt_et(a):
     v = (a or {}).get("transaction_time") or (a or {}).get("date")
     if not v:
@@ -2883,13 +2732,11 @@ def _act_dt_et(a):
         return ts.tz_convert(ET).to_pydatetime()
     except Exception:
         return None
-
 def _act_amount(a):
     try:
         return float(a.get("net_amount") or 0)
     except Exception:
         return 0.0
-
 def _alpaca_fifo_realized(fills):
     """الربح المحقق من تنفيذات Alpaca الفعلية بطريقة FIFO (أول داخل أول خارج)."""
     _min_dt = datetime(1970, 1, 1, tzinfo=ET)
@@ -2938,7 +2785,6 @@ def _alpaca_fifo_realized(fills):
         'gross_win': sum(s['pnl'] for s in wins), 'gross_loss': -sum(s['pnl'] for s in losses),
         'unmatched_qty': unmatched_qty,
     }
-
 def _alpaca_all_activities(max_pages=60):
     """كل حركات الحساب من Alpaca بدون فلتر نوع (حتى لا يضيع أي نوع غير متوقع)."""
     out = []
@@ -3096,29 +2942,28 @@ def _alpaca_cashflows_list():
         return list(d.get('flows') or []) if d.get('ok') else []
     except Exception:
         return []
-
 def _alpaca_official_line():
     """سطر مختصر في أعلى لوحة الأداء المثبتة: أرقام Alpaca الرسمية."""
     try:
         d = _alpaca_statement_data()
         if not d.get('ok'):
-            return "🏦 <b>Alpaca الرسمي:</b> تعذّر السحب الآن"
+            return " <b>Alpaca الرسمي:</b> تعذّر السحب الآن"
         pnl_txt = ""
         if d.get('official_pnl') is not None:
             pct = d.get('official_pct')
             pct_txt = f" ({pct:+.3f}%)" if pct is not None else ""
             pnl_txt = f" | ربح/خسارة كلي: <b>${d['official_pnl']:+,.2f}{pct_txt}</b>"
-        return (f"🏦 <b>Alpaca الرسمي:</b> ${d['equity']:,.2f}{pnl_txt} | "
+        return (f" <b>Alpaca الرسمي:</b> ${d['equity']:,.2f}{pnl_txt} | "
                 f"عائم ${d['unrealized']:+,.2f} (أمر 5 للكشف)")
     except Exception:
-        return "🏦 <b>Alpaca الرسمي:</b> تعذّر السحب الآن"
+        return " <b>Alpaca الرسمي:</b> تعذّر السحب الآن"
 def _alpaca_official_block_lines():
     """كتلة الأرقام الرسمية في التقرير الفوري (أمر 1)."""
     d = _alpaca_statement_data()
     if not d.get('ok'):
         return ["", "⚠️ <b>تعذّر سحب أرقام Alpaca الرسمية الآن</b>"]
     fifo = d['fifo']
-    L = ["", "🏦 <b>الأرقام الرسمية من Alpaca (المرجع الوحيد)</b>"]
+    L = ["", " <b>الأرقام الرسمية من Alpaca (المرجع الوحيد)</b>"]
     L.append(f"   قيمة الحساب ${d['equity']:,.2f} | كاش ${d['cash']:,.2f} | قيمة المراكز ${d['long_mv']:,.2f}")
     if d.get('official_pnl') is not None:
         pct = d.get('official_pct')
@@ -3131,27 +2976,27 @@ def _alpaca_official_block_lines():
     return L
 def build_alpaca_statement_text(d):
     if not d.get('ok'):
-        return ("🏦 <b>كشف Alpaca الرسمي</b>\n⚠️ تعذّر الاتصال بـ Alpaca الآن: "
+        return (" <b>كشف Alpaca الرسمي</b>\n⚠️ تعذّر الاتصال بـ Alpaca الآن: "
                 + _h("; ".join(d.get('errors') or [])[:300]))
     acct = d['account'] or {}
     num = str(acct.get('account_number') or '')
     num_masked = ("****" + num[-4:]) if len(num) >= 4 else (num or "-")
     fifo = d['fifo']
     L = [
-        f"🏦 <b>كشف حساب Alpaca الرسمي  {_h(MODE_TAG)}</b>",
-        f"🕒 {d['at'].strftime('%Y-%m-%d %H:%M ET')} | الحساب {_h(num_masked)} | الحالة {_h(acct.get('status') or '-')} | {_h(acct.get('currency') or 'USD')}",
+        f" <b>كشف حساب Alpaca الرسمي  {_h(MODE_TAG)}</b>",
+        f" {d['at'].strftime('%Y-%m-%d %H:%M ET')} | الحساب {_h(num_masked)} | الحالة {_h(acct.get('status') or '-')} | {_h(acct.get('currency') or 'USD')}",
     ]
     if not IS_LIVE:
         L.append("⚠️ <b>حساب تجريبي (Paper)</b> — لا أموال حقيقية")
     L += [
         "",
-        "<b>💰 الحساب الآن</b>",
+        "<b> الحساب الآن</b>",
         f"   قيمة الحساب (Equity): <b>${d['equity']:,.2f}</b>",
         f"   الكاش: ${d['cash']:,.2f} | القوة الشرائية: ${d['buying_power']:,.2f}",
         f"   قيمة المراكز المفتوحة: ${d['long_mv']:,.2f}",
         f"   تغيّر اليوم (Equity مقابل إغلاق أمس): ${d['equity'] - d['last_equity']:+,.2f}",
         "",
-        "<b>📊 الأداء (كل الأرقام من Alpaca)</b>",
+        "<b> الأداء (كل الأرقام من Alpaca)</b>",
     ]
     if d.get('official_pnl') is not None:
         pct = d.get('official_pct')
@@ -3175,12 +3020,12 @@ def build_alpaca_statement_text(d):
         L.append(f"   ⚠️ كمية مباعة بدون شراء مسجل في التنفيذات ({fifo['unmatched_qty']:.4f} سهم) — غير محسوبة في المحقق")
     L.append("")
     pos = d.get('positions') or []
-    L.append(f"<b>📂 المراكز المفتوحة في Alpaca: {len(pos)}</b>")
+    L.append(f"<b> المراكز المفتوحة في Alpaca: {len(pos)}</b>")
     for p in pos[:25]:
         try:
             upl = float(p.get('unrealized_pl') or 0)
             uplpc = float(p.get('unrealized_plpc') or 0) * 100.0
-            em = "🟢" if upl >= 0 else "🔴"
+            em = "" if upl >= 0 else ""
             L.append(f"   {em} <b>{_h(p.get('symbol'))}</b>: {float(p.get('qty') or 0):g} @ {float(p.get('avg_entry_price') or 0):.2f} ➜ "
                      f"{float(p.get('current_price') or 0):.2f} | قيمة ${float(p.get('market_value') or 0):,.2f} | ${upl:+,.2f} ({uplpc:+.2f}%)")
         except Exception:
@@ -3190,7 +3035,7 @@ def build_alpaca_statement_text(d):
     oo = d.get('open_orders') or []
     if oo:
         L.append("")
-        L.append(f"<b>🧾 أوامر مفتوحة في Alpaca: {len(oo)}</b>")
+        L.append(f"<b> أوامر مفتوحة في Alpaca: {len(oo)}</b>")
         for o in oo[:10]:
             try:
                 side_ar = "شراء" if str(o.get('side') or '').lower() == 'buy' else "بيع"
@@ -3203,7 +3048,7 @@ def build_alpaca_statement_text(d):
             L.append(f"   … و {len(oo) - 10} أمر آخر")
     L.append("")
     fills = sorted(d.get('fills') or [], key=lambda a: str(a.get('transaction_time') or ''), reverse=True)
-    L.append(f"<b>🔄 آخر التنفيذات الفعلية ({min(10, len(fills))} من {len(fills)})</b>")
+    L.append(f"<b> آخر التنفيذات الفعلية ({min(10, len(fills))} من {len(fills)})</b>")
     for f in fills[:10]:
         dt = _act_dt_et(f)
         side = str(f.get('side') or '').lower()
@@ -3214,7 +3059,7 @@ def build_alpaca_statement_text(d):
         except Exception:
             pass
     L.append("")
-    L.append("<b>🔍 مطابقة الأرقام</b>")
+    L.append("<b> مطابقة الأرقام</b>")
     L.append(f"   الكاش الفعلي ${d['cash']:,.2f} مقابل المتوقع من الحركات ${d['cash_expected']:,.2f} ← "
              + ("✅ مطابق" if d['cash_ok'] else f"⚠️ فرق ${d['cash_diff']:+,.2f}"))
     L.append(f"   Equity = كاش + المراكز ← " + ("✅ مطابق" if d['equity_ok'] else f"⚠️ فرق ${d['equity_diff']:+,.2f}"))
@@ -3323,7 +3168,6 @@ def _send_telegram_document(file_path, caption="", parse_mode="HTML", disable_no
     except Exception as e:
         print(f"   ⚠️ Telegram sendDocument: {e}")
         return False
-
 def send_alpaca_statement():
     try:
         d = _alpaca_statement_data(force=True)
@@ -3331,7 +3175,7 @@ def send_alpaca_statement():
         if d.get('ok'):
             p = _write_alpaca_statement_csv(d)
             _send_telegram_document(
-                p, caption=f"🧾 كشف Alpaca الكامل (الحركات + المراكز + الأوامر + المطابقة)  {_h(MODE_TAG)}"
+                p, caption=f" كشف Alpaca الكامل (الحركات + المراكز + الأوامر + المطابقة)  {_h(MODE_TAG)}"
             )
     except Exception as e:
         print(f"   ⚠️ alpaca statement: {e}")
@@ -3361,9 +3205,9 @@ def _gauge_word_ar(score):
             "متوسط" if score <= 0.2 else "قوي" if score < 0.6 else "قوي جداً")
 def _gauge_text_ar(g):
     if not g or g.get('score') is None:
-        return "🎯 <b>قوة البوت:</b> لا توجد صفقات بعد  العصاية تتحرك مع أول صفقة"
+        return " <b>قوة البوت:</b> لا توجد صفقات بعد  العصاية تتحرك مع أول صفقة"
     pf = f"{g['pf']:.2f}" if g.get('pf') is not None else "∞"
-    return (f"🎯 <b>قوة البوت:</b> {_gauge_word_ar(g['score'])} | معامل الربح {pf} | "
+    return (f" <b>قوة البوت:</b> {_gauge_word_ar(g['score'])} | معامل الربح {pf} | "
             f"نجاح {g['wr']:.0f}% من {g['n']} صفقة | صافي {'-' if g['net'] < 0 else '+'}${abs(g['net']):.2f}"
             + (" (عينة صغيرة)" if g.get('low') else ""))
 def _recon_text_ar(issues):
@@ -3387,7 +3231,6 @@ def _draw_bot_gauge(fig, g, recon_issues=None):
     ax.text(-1.0, -0.26, "LOSS", ha='center', va='center', fontsize=6.5, color='#ef4444', fontweight='bold')
     ax.text(1.0, -0.26, "PROFIT", ha='center', va='center', fontsize=6.5, color='#22c55e', fontweight='bold')
     ax.set_xlim(-1.25, 1.25); ax.set_ylim(-0.42, 1.12); ax.set_aspect('equal'); ax.axis('off')
-
     if score is not None:
         word = _gauge_word(score)
         pf = f"{g['pf']:.2f}" if g.get('pf') is not None else "inf"
@@ -3405,13 +3248,11 @@ def _draw_bot_gauge(fig, g, recon_issues=None):
     fig.text(0.856, 0.963, line2, ha='right', va='center', fontsize=8.0, color='#e2e8f0')
     fig.text(0.856, 0.945, ok_txt, ha='right', va='center', fontsize=7.5,
              color='#22c55e' if not recon_issues else '#f59e0b')
-
 def _collect_performance_dashboard_data(capture_snapshot=True):
     acct_info = _compute_live_account_breakdown()
     with _trades_lock:
         live_open_snap = {sym: dict(t) for sym, t in open_trades.items()}
     _pos_map = _alpaca_positions_map()
-
     live_pos_prices = {}
     try:
         for p in (trading.get_all_positions() or []):
@@ -3423,7 +3264,6 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
                 pass
     except Exception:
         pass
-
     conn = sqlite3.connect(DB_NAME, timeout=10)
     try:
         rows = conn.execute('''
@@ -3444,7 +3284,6 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
         ''').fetchall()
     finally:
         conn.close()
-
     open_items = []
     closed_items = []
     legacy_open_count = 0
@@ -3456,24 +3295,20 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
         'closed_realized_usd': 0.0, 'closed_cost_usd': 0.0,
         'modes': Counter(), 'syms': []
     })
-
     seen_live_syms = set()
     for r in rows:
         (tid, ticker, entry_time, entry_px, qty_orig, qty_rem, status, ticket,
          pm, s1_sold, s2_sold, pl_act, pl_stop, tr_act, be_act, r2_trg,
          bars_held, last_bc, src, sec_db, notional_db, real_pnl_db, exit_time,
          exit_reason, ex_pnl, ex_cost) = r
-
         ticker = str(ticker or '').strip().upper()
         ticket_s = str(ticket or '')
         src_s = str(src or '')
         ep = float(entry_px or 0.0)
         qo = float(qty_orig or 0.0)
         notional_est = float(notional_db or (ep * qo) or 0.0)
-
         is_legacy_or_sync = ticket_s.startswith('SYNC-') or (src_s == 'alpaca_sync')
         is_new_bot_trade = (not is_legacy_or_sync) and (notional_est >= PERF_NEW_TRADE_MIN_USD or src_s == 'scanner_s3')
-
         if status == 'OPEN':
             sec_any = sec_db or (live_open_snap.get(ticker) or {}).get('sector') or _resolve_unified_sector(ticker)
             if float((live_open_snap.get(ticker) or {}).get('qty_remaining') or qty_rem or 0) > 0:
@@ -3507,7 +3342,6 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
                     'profit_lock_active': pl_act, 'trailing_active': tr_act, 'breakeven_active': be_act,
                     'rule2_triggered': r2_trg, 'bars_held': bars_held
                 })
-
             if ep <= 0 or qr <= 0:
                 continue
             unrlzd_usd = _truth_unrealized(ticker, cur_px, ep, qr, _pos_map)
@@ -3532,7 +3366,6 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
             st_sec['modes'][pm_eff] += 1
             if ticker not in st_sec['syms']:
                 st_sec['syms'].append(ticker)
-
         elif status == 'CLOSED':
             if not is_new_bot_trade:
                 continue
@@ -3555,7 +3388,6 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
             st_sec['closed_realized_usd'] += real_usd
             st_sec['closed_cost_usd'] += cost_usd
             st_sec['modes'][pm_eff] += 1
-
     for ticker, lt in live_open_snap.items():
         if ticker in seen_live_syms:
             continue
@@ -3595,25 +3427,21 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
         st_sec['modes'][pm_eff] += 1
         if ticker not in st_sec['syms']:
             st_sec['syms'].append(ticker)
-
     open_wins = [x for x in open_items if x['unrealized_usd'] >= 0]
     open_losses = [x for x in open_items if x['unrealized_usd'] < 0]
     open_unrlzd_usd = sum(x['unrealized_usd'] for x in open_items)
     open_part_usd = sum(x['partial_realized_usd'] for x in open_items)
     open_cost_rem = sum(x['cost_rem'] for x in open_items)
     open_unrlzd_pct = (open_unrlzd_usd / open_cost_rem * 100.0) if open_cost_rem > 0 else 0.0
-
     closed_wins = [x for x in closed_items if x['realized_usd'] > 0]
     closed_losses = [x for x in closed_items if x['realized_usd'] < 0]
     closed_real_usd = sum(x['realized_usd'] for x in closed_items)
     closed_cost_usd = sum(x['cost_usd'] for x in closed_items)
     closed_ret_pct = (closed_real_usd / closed_cost_usd * 100.0) if closed_cost_usd > 0 else 0.0
     closed_wr = (len(closed_wins) / len(closed_items) * 100.0) if closed_items else 0.0
-
     total_bot_pnl_usd = closed_real_usd + open_unrlzd_usd + open_part_usd
     total_bot_cost_usd = closed_cost_usd + sum(x['notional'] for x in open_items)
     total_bot_ret_pct = (total_bot_pnl_usd / total_bot_cost_usd * 100.0) if total_bot_cost_usd > 0 else 0.0
-
     qqq_px = _get_qqq_snapshot_price()
     if capture_snapshot and acct_info['acct_ok'] and acct_info['equity'] > 0:
         try:
@@ -3630,7 +3458,6 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
             conn.close()
         except Exception as e:
             print(f"   ⚠️ equity_snapshot insert: {e}")
-
     snaps = []
     try:
         conn = sqlite3.connect(DB_NAME, timeout=10)
@@ -3641,7 +3468,6 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
         conn.close()
     except Exception:
         snaps = []
-
     times, eq_vals, bot_pct_series, qqq_pct_series, dd_series = [], [], [], [], []
     max_dd_pct = 0.0
     cur_dd_pct = 0.0
@@ -3675,7 +3501,6 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
             else:
                 qqq_pct_series.append(0.0)
             dd_series.append(dd)
-
     sectors_list = []
     for sec, d in sector_stats.items():
         tot_net = d['closed_realized_usd'] + d['open_unrealized_usd'] + d['open_partial_usd']
@@ -3693,7 +3518,6 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
         })
     # ترتيب القطاعات من الأقوى (أعلى صافي ربح) إلى الأضعف
     sectors_list.sort(key=lambda x: (-x['total_net_usd'], -x['net_pct'], -(x['open_n'] + x['closed_n']), x['sector']))
-
     return {
         'updated_at': datetime.now(ET),
         'acct': acct_info,
@@ -3724,12 +3548,10 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
             'qqq_ret_pct': qqq_pct_series[-1] if qqq_pct_series else 0.0,
         }
     }
-
 # ==============================================================================
 # PART 5B / 12: INTERACTIVE PERFORMANCE INDEX PNG VIEWS & PINNED UPDATER
 # ==============================================================================
 _chart_render_lock = threading.Lock()
-
 def _mpl_setup_dark():
     plt.rcParams.update({
         'figure.facecolor': '#0b1120',
@@ -3750,12 +3572,10 @@ def _mpl_setup_dark():
     except Exception:
         d_sym = "USD "
     return d_sym
-
 def _save_fig_atomic(fig, out_path):
     tmp_path = out_path + ".tmp.png"
     fig.savefig(tmp_path, dpi=160, facecolor=fig.get_facecolor())
     os.replace(tmp_path, out_path)
-
 def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
     if not MATPLOTLIB_OK:
         return False
@@ -3767,7 +3587,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
             gs = GridSpec(4, 2, figure=fig, height_ratios=[1.15, 0.95, 1.35, 1.35],
                           width_ratios=[1.55, 1.0], left=0.05, right=0.97, top=0.86, bottom=0.03,
                           hspace=0.38, wspace=0.18)
-
             mode_lbl = "LIVE" if IS_LIVE else "PAPER"
             upd_str = d['updated_at'].strftime("%Y-%m-%d %H:%M ET")
             fig.text(0.05, 0.962, f"BOT PERFORMANCE INDEX  |  {mode_lbl}  |  TRANSPARENT LIVE AUDIT",
@@ -3776,7 +3595,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
                      f"Updated: {upd_str}   |   Filter: New Bot Trades ({_D}3.75+)   |   Auto-Snapshot: 30m + Cmd '3'",
                      fontsize=9.5, color='#94a3b8')
             _draw_bot_gauge(fig, d.get('gauge'), d.get('recon_issues'))
-
             acct = d['acct']
             ser = d['series']
             bot_tot = d['total_bot_pnl_usd']
@@ -3784,7 +3602,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
             port_ret = ser['port_ret_pct']
             qqq_ret = ser['qqq_ret_pct']
             max_dd = ser['max_dd_pct']
-
             kpis = [
                 ("TOTAL EQUITY", f"{_D}{acct['equity']:,.2f}", "#38bdf8"),
                 (f"BOT NET P&L ({_D}3.75+)", f"{_D}{bot_tot:+.2f} ({bot_pct:+.2f}%)", "#22c55e" if bot_tot >= 0 else "#ef4444"),
@@ -3805,7 +3622,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
                 ax_k.text(0.06, 0.66, title, fontsize=7.5, color='#94a3b8', fontweight='bold', transform=ax_k.transAxes)
                 ax_k.text(0.06, 0.22, val, fontsize=10.5, color=col, fontweight='bold', transform=ax_k.transAxes)
                 x0 += w_box + gap
-
             # ─── Panel 1: Equity Return (%) vs QQQ (%) ───
             ax_eq = fig.add_subplot(gs[0, 0])
             ax_eq.set_title("Portfolio Return (%) vs QQQ Benchmark Over Time", loc='left', fontsize=10.5, fontweight='bold', color='#e2e8f0', pad=8)
@@ -3837,7 +3653,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
                 ax_eq.text(0.5, 0.5, "Waiting for initial Equity snapshot...", ha='center', va='center',
                            transform=ax_eq.transAxes, color='#94a3b8', fontsize=10)
             ax_eq.set_ylabel("Return %")
-
             # ─── Panel 2: Underwater Drawdown (%) ───
             ax_dd = fig.add_subplot(gs[0, 1])
             ax_dd.set_title(f"Drawdown Curve  (Max: {max_dd:.2f}%  |  Now: {ser['cur_dd_pct']:.2f}%)",
@@ -3857,13 +3672,11 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
                 ax_dd.text(0.5, 0.5, f"Max Drawdown: {max_dd:.2f}%\n(Builds with snapshots)",
                            ha='center', va='center', transform=ax_dd.transAxes, color='#94a3b8', fontsize=9)
             ax_dd.set_ylabel("DD %")
-
             # ─── Panel 3 Left: Account Capital & Open/Closed Audit ───
             ax_sum = fig.add_subplot(gs[1, 0])
             ax_sum.set_facecolor('#111827')
             ax_sum.set_xticks([]); ax_sum.set_yticks([])
             ax_sum.set_title(f"Real Account Breakdown & Bot Audit ({_D}3.75+ New Trades)", loc='left', fontsize=10.5, fontweight='bold', color='#e2e8f0', pad=6)
-
             leg_note = f"  |  Legacy/Sync Open: {d['legacy_open_count']}" if d['legacy_open_count'] else ""
             ax_sum.text(0.02, 0.84,
                         f"ACCOUNT CAPITAL:  Equity {_D}{acct['equity']:,.2f}  |  Settled Avail Cash {_D}{acct['settled_cash']:,.2f}  |  "
@@ -3882,13 +3695,11 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
                         f"Partial Realized (Open): {_D}{d['open_part_usd']:+.2f}  |  "
                         f"COMBINED BOT NET: {_D}{bot_tot:+.2f}{leg_note}",
                         fontsize=8.5, color='#f59e0b' if d['open_unrlzd_usd'] < 0 else '#22c55e', fontweight='bold', transform=ax_sum.transAxes)
-
             # ─── Panel 3 Right: Strategy & Behavior Mix ───
             ax_st = fig.add_subplot(gs[1, 1])
             ax_st.set_facecolor('#111827')
             ax_st.set_xticks([]); ax_st.set_yticks([])
             ax_st.set_title("Open Trades Behavior & Strategy Mix", loc='left', fontsize=10.5, fontweight='bold', color='#e2e8f0', pad=6)
-
             mode_cnt = Counter(x['profit_mode'] for x in d['open_items'])
             stage_cnt = Counter()
             for x in d['open_items']:
@@ -3900,7 +3711,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
                 elif s.startswith('BE'): stage_cnt['Breakeven'] += 1
                 elif s.startswith('Rule2'): stage_cnt['Rule2'] += 1
                 else: stage_cnt['Hold/Grace'] += 1
-
             m_line = "  |  ".join(f"{k}: {v}" for k, v in mode_cnt.most_common()) or "None"
             s_line = "  |  ".join(f"{k}: {v}" for k, v in stage_cnt.most_common()) or "None"
             qqq_txt = f"{_D}{d['qqq_price']:.2f}" if d['qqq_price'] else "N/A"
@@ -3908,7 +3718,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
             ax_st.text(0.03, 0.52, f"Open Trade States:   {s_line}", fontsize=8.5, color='#38bdf8', transform=ax_st.transAxes)
             ax_st.text(0.03, 0.24, f"QQQ Ref: {qqq_txt}  |  Open Val: {_D}{acct['long_mv']:,.2f}  |  Candidates: {len(d['candidates'])}",
                        fontsize=8.3, color='#94a3b8', transform=ax_st.transAxes)
-
             # ─── Panel 4: Open Positions Live Table ───
             ax_op = fig.add_subplot(gs[2, :])
             ax_op.set_facecolor('#111827')
@@ -3956,7 +3765,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
             else:
                 ax_op.text(0.5, 0.5, f"No open bot positions ({_D}3.75+) yet  live tracking starts on next entry.",
                            ha='center', va='center', transform=ax_op.transAxes, color='#94a3b8', fontsize=9.5)
-
             # ─── Panel 5: Sector Ranking (Strongest -> Weakest) ───
             ax_sec = fig.add_subplot(gs[3, :])
             ax_sec.set_facecolor('#111827')
@@ -3992,7 +3800,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
                         fw = 'bold' if idx_c in (0, 1, 6, 7) else 'normal'
                         ax_sec.text(cx, y, val, fontsize=8.0, color=c_use, fontweight=fw, transform=ax_sec.transAxes)
                     y -= step
-
                 ax_sec.plot([0.01, 0.99], [y + step * 0.65, y + step * 0.65], color='#334155', linewidth=0.8, transform=ax_sec.transAxes)
                 tot_col = '#22c55e' if d['total_bot_pnl_usd'] >= 0 else '#ef4444'
                 tot_vals = [
@@ -4011,7 +3818,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
             else:
                 ax_sec.text(0.5, 0.5, f"No sector trades ({_D}3.75+) yet  strongest-to-weakest ranking populates on entry.",
                             ha='center', va='center', transform=ax_sec.transAxes, color='#94a3b8', fontsize=9.5)
-
             _save_fig_atomic(fig, out_path)
             return True
         except Exception as e:
@@ -4021,7 +3827,6 @@ def _generate_performance_chart_png(d, out_path=PERF_CHART_FILE):
             if fig is not None:
                 try: plt.close(fig)
                 except Exception: pass
-
 def _generate_sectors_chart_png(d, out_path=PERF_CHART_FILE):
     if not MATPLOTLIB_OK:
         return False
@@ -4032,13 +3837,11 @@ def _generate_sectors_chart_png(d, out_path=PERF_CHART_FILE):
             fig = plt.figure(figsize=(15, 10.5), dpi=160)
             gs = GridSpec(3, 1, figure=fig, height_ratios=[1.25, 1.5, 0.65],
                           left=0.14, right=0.96, top=0.88, bottom=0.04, hspace=0.36)
-
             upd_str = d['updated_at'].strftime("%Y-%m-%d %H:%M ET")
             fig.text(0.05, 0.955, f"SECTOR RANKING & ROUND-ROBIN DIVERSIFICATION  |  {'LIVE' if IS_LIVE else 'PAPER'}",
                      fontsize=14.5, fontweight='bold', color='#f8fafc')
             fig.text(0.05, 0.925, f"Ranked Strongest (#1) to Weakest (#N) on {_D}3.75+ Bot Trades  |  Updated: {upd_str}",
                      fontsize=9.5, color='#94a3b8')
-
             secs = d['sectors']
             ax_bar = fig.add_subplot(gs[0, 0])
             ax_bar.grid(True, axis='x', linestyle='--', alpha=0.18, color='#64748b')
@@ -4063,7 +3866,6 @@ def _generate_sectors_chart_png(d, out_path=PERF_CHART_FILE):
                 ax_bar.set_xticks([]); ax_bar.set_yticks([])
                 ax_bar.text(0.5, 0.5, f"No new bot trades ({_D}3.75+) recorded yet for sector performance ranking.",
                             ha='center', va='center', transform=ax_bar.transAxes, color='#94a3b8', fontsize=10)
-
             ax_tbl = fig.add_subplot(gs[1, 0])
             ax_tbl.set_facecolor('#111827')
             ax_tbl.set_xticks([]); ax_tbl.set_yticks([])
@@ -4095,7 +3897,6 @@ def _generate_sectors_chart_png(d, out_path=PERF_CHART_FILE):
                     y -= step
             else:
                 ax_tbl.text(0.5, 0.5, "Waiting for new bot entries...", ha='center', va='center', transform=ax_tbl.transAxes, color='#94a3b8')
-
             ax_rr = fig.add_subplot(gs[2, 0])
             ax_rr.set_facecolor('#111827')
             ax_rr.set_xticks([]); ax_rr.set_yticks([])
@@ -4108,7 +3909,6 @@ def _generate_sectors_chart_png(d, out_path=PERF_CHART_FILE):
                     ax_rr.text(0.02, 0.28, dist_txt[150:300], fontsize=8.8, color='#38bdf8', fontweight='bold', transform=ax_rr.transAxes)
             else:
                 ax_rr.text(0.02, 0.50, "No open positions currently.", fontsize=9.0, color='#94a3b8', transform=ax_rr.transAxes)
-
             _save_fig_atomic(fig, out_path)
             return True
         except Exception as e:
@@ -4118,7 +3918,6 @@ def _generate_sectors_chart_png(d, out_path=PERF_CHART_FILE):
             if fig is not None:
                 try: plt.close(fig)
                 except Exception: pass
-
 def _generate_candidates_chart_png(d, page=0, out_path=PERF_CHART_FILE):
     if not MATPLOTLIB_OK:
         return False
@@ -4130,28 +3929,24 @@ def _generate_candidates_chart_png(d, page=0, out_path=PERF_CHART_FILE):
             ax = fig.add_axes([0.04, 0.05, 0.92, 0.80])
             ax.set_facecolor('#111827')
             ax.set_xticks([]); ax.set_yticks([])
-
             cands = d.get('candidates') or []
             n_cand = len(cands)
             per_page = 7
             max_p = max(0, (n_cand - 1) // per_page)
             page = max(0, min(int(page or 0), max_p))
             chunk = cands[page * per_page:(page + 1) * per_page]
-
             with _state_lock:
                 ai_meta = dict(_daily_state.get('ai_plan_meta') or {})
             ai_status = (
                 f"AI Plan Ready ({ai_meta.get('at_short', '09:00 ET')})"
                 if ai_meta.get('ok') else f"AI Filter Scheduled @ {AI_FILTER_HOUR_ET:02d}:{AI_FILTER_MINUTE_ET:02d} ET"
             )
-
             upd_str = d['updated_at'].strftime("%Y-%m-%d %H:%M ET")
             fig.text(0.04, 0.94, f"TOMORROW CANDIDATES & AI MORNING PLAN  |  {'LIVE' if IS_LIVE else 'PAPER'}  |  Total: {n_cand}",
                      fontsize=14.5, fontweight='bold', color='#f8fafc')
             fig.text(0.04, 0.90,
                      f"Page {page + 1}/{max_p + 1}  |  {ai_status}  |  Sector Round-Robin + Approve/Reject Below  |  Updated: {upd_str}",
                      fontsize=9.3, color='#94a3b8')
-
             if chunk:
                 headers = ["#", "Symbol", "Sector", "Signal State", "AI Entry Plan", "Target 1 / Mode", "ATR | Spr"]
                 xs = [0.015, 0.055, 0.145, 0.30, 0.49, 0.70, 0.87]
@@ -4159,7 +3954,6 @@ def _generate_candidates_chart_png(d, page=0, out_path=PERF_CHART_FILE):
                 for hx, ht in zip(xs[1:], headers[1:]):
                     ax.text(hx, 0.92, ht, fontsize=8.8, fontweight='bold', color='#94a3b8', transform=ax.transAxes)
                 ax.plot([0.015, 0.985], [0.87, 0.87], color='#334155', linewidth=1.0, transform=ax.transAxes)
-
                 y = 0.77
                 step = 0.105
                 for idx_r, c in enumerate(chunk, start=page * per_page + 1):
@@ -4167,7 +3961,6 @@ def _generate_candidates_chart_png(d, page=0, out_path=PERF_CHART_FILE):
                     st_col = '#22c55e' if c['ready_now'] else '#f59e0b'
                     sp_txt = f"{c['spread']:.2f}%" if c['spread'] is not None else "-"
                     atr_txt = f"{c['atr']:.2f}" if c['atr'] > 0 else "-"
-
                     ai = c.get('ai') or {}
                     ai_dec = ai.get('decision')
                     if ai_dec == 'APPROVE':
@@ -4185,7 +3978,6 @@ def _generate_candidates_chart_png(d, page=0, out_path=PERF_CHART_FILE):
                     else:
                         ai_entry_txt = "Pending 09:00" if c['ready_now'] else "Wait Algo"
                         ai_col = '#94a3b8'
-
                     t1 = float(ai.get('first_target_price') or 0)
                     pm = str(ai.get('profit_mode') or '')[:3]
                     if t1 > 0 and pm:
@@ -4194,7 +3986,6 @@ def _generate_candidates_chart_png(d, page=0, out_path=PERF_CHART_FILE):
                         t1_txt = f"[{pm}]"
                     else:
                         t1_txt = "-"
-
                     row_v = [
                         f"{idx_r}", c['sym'], c['sector'][:15], st_lbl,
                         ai_entry_txt, t1_txt, f"{atr_txt} | {sp_txt}"
@@ -4216,7 +4007,6 @@ def _generate_candidates_chart_png(d, page=0, out_path=PERF_CHART_FILE):
             else:
                 ax.text(0.5, 0.5, "No hot candidates waiting in Watchlist right now.",
                         ha='center', va='center', transform=ax.transAxes, color='#94a3b8', fontsize=11)
-
             _save_fig_atomic(fig, out_path)
             return True
         except Exception as e:
@@ -4226,7 +4016,6 @@ def _generate_candidates_chart_png(d, page=0, out_path=PERF_CHART_FILE):
             if fig is not None:
                 try: plt.close(fig)
                 except Exception: pass
-
 def _generate_open_trades_chart_png(d, page=0, confirm_close_sym=None, out_path=PERF_CHART_FILE):
     if not MATPLOTLIB_OK:
         return False
@@ -4238,14 +4027,12 @@ def _generate_open_trades_chart_png(d, page=0, confirm_close_sym=None, out_path=
             ax = fig.add_axes([0.04, 0.05, 0.92, 0.80])
             ax.set_facecolor('#111827')
             ax.set_xticks([]); ax.set_yticks([])
-
             items = d.get('open_items') or []
             n_op = len(items)
             per_page = 7
             max_p = max(0, (n_op - 1) // per_page)
             page = max(0, min(int(page or 0), max_p))
             chunk = items[page * per_page:(page + 1) * per_page]
-
             upd_str = d['updated_at'].strftime("%Y-%m-%d %H:%M ET")
             fig.text(0.04, 0.94, f"OPEN BOT TRADES ({_D}3.75+)  LIVE PROFIT / LOSS & STATUS  |  Open: {n_op}",
                      fontsize=14.5, fontweight='bold', color='#f8fafc')
@@ -4253,11 +4040,9 @@ def _generate_open_trades_chart_png(d, page=0, confirm_close_sym=None, out_path=
                      f"In Profit: {d['open_wins_n']} ({_D}{d['open_wins_usd']:+.2f})  |  In Loss: {d['open_losses_n']} ({_D}{d['open_losses_usd']:+.2f})  |  "
                      f"Net Unrealized: {_D}{d['open_unrlzd_usd']:+.2f}  |  Page {page + 1}/{max_p + 1}  |  {upd_str}",
                      fontsize=9.3, color='#cbd5e1')
-
             if confirm_close_sym:
                 ax.text(0.5, 0.95, f"CONFIRM MANUAL MARKET SELL FOR: {confirm_close_sym} (Click Confirm or Cancel below)",
                         ha='center', va='center', fontsize=10, fontweight='bold', color='#f59e0b', transform=ax.transAxes)
-
             if chunk:
                 headers = ["#", "Symbol", "Sector", "Entry", "Live", "P&L %", "Unrlzd", "Part Sold", "What Happened / Status"]
                 xs = [0.015, 0.06, 0.15, 0.31, 0.40, 0.49, 0.58, 0.67, 0.77]
@@ -4265,7 +4050,6 @@ def _generate_open_trades_chart_png(d, page=0, confirm_close_sym=None, out_path=
                 for hx, ht in zip(xs, headers):
                     ax.text(hx, y_h, ht, fontsize=8.8, fontweight='bold', color='#94a3b8', transform=ax.transAxes)
                 ax.plot([0.015, 0.985], [0.83, 0.83], color='#334155', linewidth=1.0, transform=ax.transAxes)
-
                 y = 0.73
                 step = 0.10
                 for idx_r, it in enumerate(chunk, start=page * per_page + 1):
@@ -4286,7 +4070,6 @@ def _generate_open_trades_chart_png(d, page=0, confirm_close_sym=None, out_path=
             else:
                 ax.text(0.5, 0.5, f"No open new bot positions ({_D}3.75+) right now.",
                         ha='center', va='center', transform=ax.transAxes, color='#94a3b8', fontsize=10.5)
-
             _save_fig_atomic(fig, out_path)
             return True
         except Exception as e:
@@ -4296,23 +4079,21 @@ def _generate_open_trades_chart_png(d, page=0, confirm_close_sym=None, out_path=
             if fig is not None:
                 try: plt.close(fig)
                 except Exception: pass
-
 def _build_pinned_tab_caption(d, view="main", page=0, confirm_close_sym=None):
     acct = d['acct']
     ser = d['series']
     upd = d['updated_at'].strftime("%Y-%m-%d %H:%M ET")
     top_sec = d['sectors'][0] if d['sectors'] else None
     bot_sec = d['sectors'][-1] if len(d['sectors']) > 1 else None
-
     if view == "sectors":
         lines = [
-            f"🧭 <b>ترتيب القطاعات من الأقوى للأضعف  {_h(MODE_TAG)}</b>",
-            f"🕒 آخر تحديث: {upd}",
+            f" <b>ترتيب القطاعات من الأقوى للأضعف  {_h(MODE_TAG)}</b>",
+            f" آخر تحديث: {upd}",
             "",
         ]
         if d['sectors']:
             for idx_s, sc in enumerate(d['sectors'][:8], start=1):
-                em = "🥇" if idx_s == 1 else ("🟢" if sc['total_net_usd'] >= 0 else "🔴")
+                em = "" if idx_s == 1 else ("" if sc['total_net_usd'] >= 0 else "")
                 lines.append(
                     f"{em} <b>#{idx_s} {_h(sc['sector'])}</b>: ${sc['total_net_usd']:+.2f} ({sc['net_pct']:+.1f}%) | "
                     f"مفتوح {sc['open_n']} | مغلق {sc['closed_n']} [{_h(sc['modes_txt'])}]"
@@ -4322,25 +4103,23 @@ def _build_pinned_tab_caption(d, view="main", page=0, confirm_close_sym=None):
         dist = d.get('all_open_sector_dist') or {}
         if dist:
             lines.append("")
-            lines.append("📊 <b>التوزيع الحي الحالي:</b> " + " | ".join(f"{_h(k)}:{v}" for k, v in sorted(dist.items(), key=lambda kv: -kv[1])[:8]))
-
+            lines.append(" <b>التوزيع الحي الحالي:</b> " + " | ".join(f"{_h(k)}:{v}" for k, v in sorted(dist.items(), key=lambda kv: -kv[1])[:8]))
     elif view == "candidates":
         cands = d.get('candidates') or []
         with _state_lock:
             ai_meta = dict(_daily_state.get('ai_plan_meta') or {})
         lines = [
-            f"🎯 <b>المرشحون للغد / المراقبة ({len(cands)})  {_h(MODE_TAG)}</b>",
-            f"🕒 آخر تحديث: {upd}",
+            f" <b>المرشحون للغد / المراقبة ({len(cands)})  {_h(MODE_TAG)}</b>",
+            f" آخر تحديث: {upd}",
         ]
         if ai_meta.get('ok'):
             lines.append(
-                f"🤖 <b>خطة AI قبل الإغلاق ({_h(ai_meta.get('at_short', '15:30 ET'))}):</b> "
+                f" <b>خطة AI قبل الإغلاق ({_h(ai_meta.get('at_short', '15:30 ET'))}):</b> "
                 f"فوري {ai_meta.get('approved', 0)} | تصحيح {ai_meta.get('dip', 0)} | مستبعد {ai_meta.get('veto', 0)}"
             )
         else:
-            lines.append(f"<i>🤖 الفلتر الذكي يعمل مرة واحدة {AI_FILTER_HOUR_ET:02d}:{AI_FILTER_MINUTE_ET:02d} ET  وتتحكم بالرفض/الموافقة أدناه ❌✅</i>")
+            lines.append(f"<i> الفلتر الذكي يعمل مرة واحدة {AI_FILTER_HOUR_ET:02d}:{AI_FILTER_MINUTE_ET:02d} ET  وتتحكم بالرفض/الموافقة أدناه ❌✅</i>")
         lines.append("")
-
         per_p = 7
         chunk = cands[page * per_p:(page + 1) * per_p]
         if chunk:
@@ -4353,32 +4132,30 @@ def _build_pinned_tab_caption(d, view="main", page=0, confirm_close_sym=None):
                     pm = str(ai.get('profit_mode') or '')[:3]
                     rsn = safe_truncate(ai.get('reason_ar') or '', 52)
                     if dec == 'APPROVE':
-                        em = "🤖✅"
+                        em = "✅"
                         plan_txt = "دخول فوري"
                     elif dec == 'DIP_ONLY':
                         mx = float(ai.get('max_entry_price') or 0)
-                        em = "🤖🎯"
+                        em = ""
                         plan_txt = f"تصحيح≤{mx:.2f}" if mx > 0 else "انتظار تصحيح"
                     else:
-                        em = "🤖🚫"
+                        em = ""
                         plan_txt = "مستبعد AI"
                     t1_s = f" | هدف1:{t1:.2f}[{pm}]" if t1 > 0 else (f" | [{pm}]" if pm else "")
                     rsn_s = f"\n   ↳ <i>{_h(rsn)}</i>" if rsn else ""
                     lines.append(f"{em} <b>{rk} {_h(c['sym'])}</b> [{_h(c['sector'])}] | {plan_txt}{t1_s}{rsn_s}")
                 else:
-                    em = "✅" if c['ready_now'] else "🟡"
+                    em = "✅" if c['ready_now'] else ""
                     lines.append(f"{em} <b>{_h(c['sym'])}</b> [{_h(c['sector'])}] | ATR={c['atr']:.2f}")
         else:
             lines.append("لا يوجد مرشحون بانتظار الدخول حالياً.")
-
     elif view == "log":
         lines = _build_log_caption(upd).split("\n")
-
     elif view == "open":
         items = d.get('open_items') or []
         lines = [
-            f"📂 <b>الصفقات المفتوحة ($3.75+)  {_h(MODE_TAG)}</b>",
-            f"🕒 {upd} | 🟢 ربحان: {d['open_wins_n']} (${d['open_wins_usd']:+.2f}) | 🔴 خسران: {d['open_losses_n']} (${d['open_losses_usd']:+.2f})",
+            f" <b>الصفقات المفتوحة ($3.75+)  {_h(MODE_TAG)}</b>",
+            f" {upd} |  ربحان: {d['open_wins_n']} (${d['open_wins_usd']:+.2f}) |  خسران: {d['open_losses_n']} (${d['open_losses_usd']:+.2f})",
             ""
         ]
         if confirm_close_sym:
@@ -4388,40 +4165,37 @@ def _build_pinned_tab_caption(d, view="main", page=0, confirm_close_sym=None):
             chunk = items[page * per_p:(page + 1) * per_p]
             if chunk:
                 for it in chunk:
-                    em = "🟢" if it['unrealized_usd'] >= 0 else "🔴"
+                    em = "" if it['unrealized_usd'] >= 0 else ""
                     lines.append(f"{em} <b>{_h(it['ticker'])}</b> [{_h(it['sector'])}]: {it['unrealized_pct']:+.2f}% (${it['unrealized_usd']:+.2f}) | {_h(it['status_txt'])}")
             else:
                 lines.append("لا توجد صفقات مفتوحة جديدة ($3.75+) حالياً.")
-
     else:
         lines = [
-            f"📊 <b>مؤشر الأداء الحقيقي  {_h(MODE_TAG)}</b>",
-            f"🕒 آخر تحديث: {upd}",
+            f" <b>مؤشر الأداء الحقيقي  {_h(MODE_TAG)}</b>",
+            f" آخر تحديث: {upd}",
             _alpaca_official_line(),
             "",
-            f"💰 <b>المحفظة:</b> ${acct['equity']:,.2f} | كاش متاح: ${acct['settled_cash']:,.2f} | احتياطي: ${acct['reserve']:,.2f} | T+1: ${acct['unsettled_t1']:,.2f}",
-            f"📈 <b>العائد مع الزمن:</b> المحفظة {ser['port_ret_pct']:+.2f}% | QQQ {ser['qqq_ret_pct']:+.2f}% | أقصى هبوط: {ser['max_dd_pct']:.2f}%",
+            f" <b>المحفظة:</b> ${acct['equity']:,.2f} | كاش متاح: ${acct['settled_cash']:,.2f} | احتياطي: ${acct['reserve']:,.2f} | T+1: ${acct['unsettled_t1']:,.2f}",
+            f" <b>العائد مع الزمن:</b> المحفظة {ser['port_ret_pct']:+.2f}% | QQQ {ser['qqq_ret_pct']:+.2f}% | أقصى هبوط: {ser['max_dd_pct']:.2f}%",
             "",
             _gauge_text_ar(d.get('gauge')),
             _recon_text_ar(d.get('recon_issues')),
-            f"🎯 <b>صفقات البوت ($3.75+):</b> صافي <b>${d['total_bot_pnl_usd']:+.2f} ({d['total_bot_ret_pct']:+.2f}%)</b>",
+            f" <b>صفقات البوت ($3.75+):</b> صافي <b>${d['total_bot_pnl_usd']:+.2f} ({d['total_bot_ret_pct']:+.2f}%)</b>",
             f" مغلقة: {d['closed_count']} (✅ {d['closed_wins_n']} / ❌ {d['closed_losses_n']} | نجاح {d['closed_wr']:.1f}% | ${d['closed_real_usd']:+.2f})",
-            f" مفتوحة: {d['open_count']} (🟢 {d['open_wins_n']} ربحان ${d['open_wins_usd']:+.2f} | 🔴 {d['open_losses_n']} خسران ${d['open_losses_usd']:+.2f} | عائم ${d['open_unrlzd_usd']:+.2f})",
+            f" مفتوحة: {d['open_count']} ( {d['open_wins_n']} ربحان ${d['open_wins_usd']:+.2f} |  {d['open_losses_n']} خسران ${d['open_losses_usd']:+.2f} | عائم ${d['open_unrlzd_usd']:+.2f})",
         ]
         if abs(d['open_part_usd']) > 0.001:
             lines.append(f" أرباح جزئية محققة من صفقات مفتوحة: ${d['open_part_usd']:+.2f}")
         if top_sec:
-            lines.append(f"🥇 أقوى قطاع: <b>{_h(top_sec['sector'])}</b> (${top_sec['total_net_usd']:+.2f})")
+            lines.append(f" أقوى قطاع: <b>{_h(top_sec['sector'])}</b> (${top_sec['total_net_usd']:+.2f})")
         if bot_sec and bot_sec['sector'] != (top_sec or {}).get('sector'):
-            lines.append(f"📉 أضعف قطاع: <b>{_h(bot_sec['sector'])}</b> (${bot_sec['total_net_usd']:+.2f})")
+            lines.append(f" أضعف قطاع: <b>{_h(bot_sec['sector'])}</b> (${bot_sec['total_net_usd']:+.2f})")
         lines.append("")
         lines.append("<i>اضغط على أي زر بالأسفل للتنقل جوه الرسالة المثبتة؛ أو أرسل 3 لتحديث فوري.</i>")
-
     cap = "\n".join(lines)
     if len(cap) > 1000:
         cap = cap[:995] + "…"
     return cap
-
 def _update_pinned_dashboard(force_new_pin=False, capture_snapshot=True, view="main", page=0, confirm_close_sym=None):
     if not SIGNAL_CARD_ENABLED or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         return False
@@ -4439,7 +4213,6 @@ def _update_pinned_dashboard(force_new_pin=False, capture_snapshot=True, view="m
             ok_img = _generate_open_trades_chart_png(d, page=page, confirm_close_sym=confirm_close_sym, out_path=PERF_CHART_FILE)
         else:
             ok_img = _generate_performance_chart_png(d, PERF_CHART_FILE)
-
         caption = _build_pinned_tab_caption(d, view=view, page=page, confirm_close_sym=confirm_close_sym)
         kb = _build_pinned_tab_keyboard(
             active_tab=view, cand_items=d['candidates'], open_items=d['open_items'],
@@ -4449,7 +4222,6 @@ def _update_pinned_dashboard(force_new_pin=False, capture_snapshot=True, view="m
             if force_new_pin:
                 send_telegram(caption, reply_markup=kb, disable_notification=True)
             return False
-
         with _tg_media_lock:
             old_id = _kv_get("perf_pin_msg_id")
             if (not force_new_pin) and old_id:
@@ -4459,7 +4231,6 @@ def _update_pinned_dashboard(force_new_pin=False, capture_snapshot=True, view="m
                 if "not found" not in str(why).lower() and "message" not in str(why).lower():
                     print(f"   ⚠️ edit dashboard photo: {why}")
                     return False
-
             ok_send, new_id = _send_telegram_photo(
                 PERF_CHART_FILE, caption=caption, reply_markup=kb, disable_notification=(not force_new_pin)
             )
@@ -4473,7 +4244,6 @@ def _update_pinned_dashboard(force_new_pin=False, capture_snapshot=True, view="m
     except Exception as e:
         print(f"   ⚠️ update_pinned_dashboard: {e}")
         return False
-
 def start_equity_dashboard_scheduler(interval_sec=PERF_SNAPSHOT_INTERVAL_SEC):
     def loop():
         time.sleep(8)
@@ -4488,8 +4258,7 @@ def start_equity_dashboard_scheduler(interval_sec=PERF_SNAPSHOT_INTERVAL_SEC):
             except Exception as e:
                 print(f"   ⚠️ dashboard scheduler: {e}")
     threading.Thread(target=loop, daemon=True).start()
-    print(f"   📊 equity dashboard scheduler started (every {interval_sec // 60}m  silent pinned update)")
-
+    print(f"    equity dashboard scheduler started (every {interval_sec // 60}m  silent pinned update)")
 # ==============================================================================
 # PART 6 / 12: SUPERATR + SATS ENGINE  PINE v6 MATCHED (محرك المؤشرات)
 # ==============================================================================
@@ -4528,7 +4297,6 @@ class SuperATR:
         self.pending_signal_bar_date = None
         self.last_closed_algo_flip_up = False
         self.algo_flipped_prev_bar = False
-
         self.sats_raw_atr_history = []
         self.sats_atr_seed_tr = []
         self.sats_atr_history = []
@@ -4554,7 +4322,6 @@ class SuperATR:
         self.sats_upper_anchor_w = None
         self.sats_lower_band = None
         self.sats_upper_band = None
-
         self.sats_last_pivot_high = None
         self.sats_last_pivot_low = None
         self.sats_last_pivot_high_bar = None
@@ -4571,7 +4338,6 @@ class SuperATR:
             'hit1': False, 'hit2': False, 'hit3': False,
             'be_moved': False, 'remaining': 0.0,
         }
-
         self.last_closed_sats_flip_up = False
         self.last_closed_sats_confirmed_buy = False
         self.confluence_entry_ready = False
@@ -4584,7 +4350,6 @@ class SuperATR:
         self.sats_last_tqi = 0.0
         self.sats_last_vol_z = 0.0
         self.sats_last_er = 0.0
-
     def prep_state(self):
         """مطابق 100% لـ Pine: الإشارتان معاً أو SATS ثم انتظار قلبة Algo."""
         if self.confluence_entry_ready:
@@ -4594,10 +4359,8 @@ class SuperATR:
         if self.algo_trend == 1:
             return 'UPTREND_ONLY'
         return 'NONE'
-
     def is_hot_candidate(self):
         return self.prep_state() in ('CONFLUENCE_READY', 'WAIT_ALGO')
-
     def _preview_rma(self, tr):
         if len(self._atr_seed_tr) + 1 < self.atr_period:
             return None
@@ -4607,7 +4370,6 @@ class SuperATR:
             return tr
         a = 1.0 / self.atr_period
         return a * tr + (1.0 - a) * self.atr_history[-1]
-
     def _calc(self, o, h, l, c):
         prev_c = self.prev_close
         tr = (h - l) if prev_c is None else max(h - l, abs(h - prev_c), abs(l - prev_c))
@@ -4639,7 +4401,6 @@ class SuperATR:
         return dict(atr=atr, trend=trend, prev_trend=self.prev_trend,
                     main_line=main, secondary_line=sec, final_upper=fu, final_lower=fl,
                     buy_signal=buy, prev_close=prev_c)
-
     def _percentile(self, values, percentage):
         if not values: return None
         ordered = sorted(values)
@@ -4650,7 +4411,6 @@ class SuperATR:
         hi = int(math.ceil(rank))
         if hi >= count: hi = count - 1
         return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
-
     def _compute_ut_bot(self, h, l, c, atr, prev_c):
         ut_src = c
         n_loss = 1.0 * (atr or 0.0)
@@ -4669,7 +4429,6 @@ class SuperATR:
             elif prev_c > prev_stop and ut_src < prev_stop: ut_pos = -1
             else: ut_pos = self.prev_ut_pos
         return dict(xatr_stop=xatr_stop, ut_pos=ut_pos)
-
     def _pine_commit(self, o, h, l, c, st, bar_date=None):
         atr = st['atr']
         prev_c = self.prev_close
@@ -4751,7 +4510,6 @@ class SuperATR:
         self.prev_upper_band = new_upper
         self.algo_trend = new_trend
         self.trend_extreme = new_extreme
-
     def _sats_update_closed_bar(self, o, h, l, c, v, bar_date):
         def _clamp(val, lo, hi): return max(lo, min(hi, val))
         def _map(val, in_lo, in_hi, out_lo, out_hi):
@@ -4784,14 +4542,12 @@ class SuperATR:
             if score >= SATS_GRADE_SCORE_A:  return 1
             if score >= SATS_GRADE_SCORE_B:  return 2
             return 3
-
         bar_idx = self.sats_bar_counter
         prev_c = self.sats_prev_close
         closes = self.sats_close_history + [c]
         highs  = self.sats_high_history  + [h]
         lows   = self.sats_low_history   + [l]
         vols   = self.sats_vol_history   + [float(v or 0.0)]
-
         tr = (h - l) if prev_c is None else max(h - l, abs(h - prev_c), abs(l - prev_c))
         self.sats_atr_seed_tr.append(tr)
         raw_atr = None
@@ -4805,11 +4561,9 @@ class SuperATR:
             self.sats_atr_history.append(raw_atr)
             if len(self.sats_raw_atr_history) > 1000: self.sats_raw_atr_history.pop(0)
             if len(self.sats_atr_history) > 1000: self.sats_atr_history.pop(0)
-
         atr_baseline = (sum(self.sats_raw_atr_history[-SATS_ATR_BASELINE:]) / SATS_ATR_BASELINE
                         if len(self.sats_raw_atr_history) >= SATS_ATR_BASELINE else None)
         vol_ratio = _sdiv(raw_atr, atr_baseline, 1.0) if (raw_atr is not None and atr_baseline is not None) else 1.0
-
         rsi_val = None
         if prev_c is not None:
             chg = c - prev_c
@@ -4830,7 +4584,6 @@ class SuperATR:
                     rsi_val = 100.0 if self.sats_rsi_up_rma > 0 else 50.0
                 else:
                     rsi_val = 100.0 - (100.0 / (1.0 + (self.sats_rsi_up_rma / self.sats_rsi_dn_rma)))
-
         if len(vols) >= SATS_VOL_LEN:
             vw = vols[-SATS_VOL_LEN:]
             v_mean = sum(vw) / float(SATS_VOL_LEN)
@@ -4841,7 +4594,6 @@ class SuperATR:
             has_volume = False
             vol_z_raw = 0.0
         vol_z = vol_z_raw if has_volume else 0.0
-
         is_warmed_up = (
             bar_idx >= SATS_WARMUP_BARS
             and atr_baseline is not None
@@ -4850,20 +4602,17 @@ class SuperATR:
             and len(closes) >= SATS_ER_LEN + 1
             and (not SATS_USE_RSI or rsi_val is not None)
         )
-
         if len(closes) >= SATS_ER_LEN + 1:
             change = abs(closes[-1] - closes[-SATS_ER_LEN - 1])
             volatility = sum(abs(closes[i] - closes[i - 1]) for i in range(len(closes) - SATS_ER_LEN, len(closes)))
             er = _clamp(_sdiv(change, volatility, 0.0), 0.0, 1.0)
         else:
             er = 0.0
-
         if vol_ratio < 1.0:
             tqi_vol = _map(vol_ratio, 0.5, 1.0, 0.0, 1.0)
         else:
             tqi_vol = _map(vol_ratio, 1.3, 2.2, 1.0, 0.0)
         tqi_vol_avail = (SATS_TQI_VOL_MODE != "Volume activity") or has_volume
-
         if len(highs) >= SATS_TQI_STRUCT_LEN:
             struct_hi = max(highs[-SATS_TQI_STRUCT_LEN:])
             struct_lo = min(lows[-SATS_TQI_STRUCT_LEN:])
@@ -4871,7 +4620,6 @@ class SuperATR:
             struct_hi, struct_lo = h, l
         price_pos = _sdiv(c - struct_lo, struct_hi - struct_lo, 0.5)
         tqi_struct = _clamp(abs(price_pos - 0.5) * 2.0, 0.0, 1.0)
-
         if len(closes) >= SATS_TQI_MOM_LEN + 1:
             window_change = c - closes[-SATS_TQI_MOM_LEN - 1]
             recent = closes[-SATS_TQI_MOM_LEN - 1:]
@@ -4883,19 +4631,16 @@ class SuperATR:
         else:
             tqi_mom = 0.0
             ups = downs = 0
-
         avail_vol_w = SATS_W_VOL if tqi_vol_avail else 0.0
         wsum = SATS_W_ER + avail_vol_w + SATS_W_STRUCT + SATS_W_MOM
         wdenom = wsum if wsum > 0 else 1.0
         tqi = _clamp((er * SATS_W_ER + tqi_vol * avail_vol_w + tqi_struct * SATS_W_STRUCT + tqi_mom * SATS_W_MOM) / wdenom, 0.0, 1.0)
-
         net_change = (c - closes[-SATS_ER_LEN - 1]) if len(closes) >= SATS_ER_LEN + 1 else 0.0
         dir_wsum = SATS_W_ER + SATS_W_STRUCT + SATS_W_MOM
         up_struct_part   = _clamp(price_pos, 0.0, 1.0) * SATS_W_STRUCT + (ups / float(SATS_TQI_MOM_LEN)) * SATS_W_MOM
         down_struct_part = _clamp(1.0 - price_pos, 0.0, 1.0) * SATS_W_STRUCT + (downs / float(SATS_TQI_MOM_LEN)) * SATS_W_MOM
         up_dir_q   = _clamp(((er if net_change > 0 else 0.0) * SATS_W_ER + up_struct_part) / dir_wsum, 0.0, 1.0) if dir_wsum > 0 else 0.5
         down_dir_q = _clamp(((er if net_change < 0 else 0.0) * SATS_W_ER + down_struct_part) / dir_wsum, 0.0, 1.0) if dir_wsum > 0 else 0.5
-
         win_len = min(len(closes), SATS_ER_LEN + 1)
         sub_c = closes[-win_len:]
         min_c = min(sub_c)
@@ -4925,7 +4670,6 @@ class SuperATR:
         tqi_vol_part = tqi_vol * avail_vol_w
         up_sig_tqi   = _clamp((up_leg_q * SATS_W_ER + tqi_vol_part + up_struct_part) / wdenom, 0.0, 1.0)
         down_sig_tqi = _clamp((down_leg_q * SATS_W_ER + tqi_vol_part + down_struct_part) / wdenom, 0.0, 1.0)
-
         qs = SATS_QUALITY_STR
         quality_dev = (1.0 - tqi) ** SATS_QUALITY_CURVE
         tqi_mult = 1.0 - qs + qs * (SATS_TQI_FLOOR + SATS_TQI_RANGE * quality_dev)
@@ -4937,7 +4681,6 @@ class SuperATR:
             passive_raw = sym_mult * asym_widen
         else:
             active_raw = passive_raw = sym_mult
-
         if self.sats_active_mult_sm is None:
             self.sats_active_mult_sm  = active_raw
             self.sats_passive_mult_sm = passive_raw
@@ -4948,15 +4691,12 @@ class SuperATR:
         else:
             self.sats_active_mult_sm  = active_raw
             self.sats_passive_mult_sm = passive_raw
-
         active_mult  = self.sats_active_mult_sm
         passive_mult = self.sats_passive_mult_sm
-
         prev_trend = self.sats_st_trend
         prev_lower_band = self.sats_lower_band
         prev_upper_band = self.sats_upper_band
         prev_close = self.sats_prev_close
-
         if raw_atr is not None:
             lower_mult = active_mult  if prev_trend ==  1 else passive_mult
             upper_mult = passive_mult if prev_trend ==  1 else active_mult
@@ -4964,10 +4704,8 @@ class SuperATR:
             upper_raw = c + upper_mult * raw_atr
             lower_w = lower_mult * raw_atr
             upper_w = upper_mult * raw_atr
-
             lower_live = (prev_trend ==  1 and self.sats_st_trend_prev ==  1)
             upper_live = (prev_trend == -1 and self.sats_st_trend_prev == -1)
-
             lower_hold = (
                 self.sats_lower_core is not None
                 and prev_lower_band is not None and prev_close is not None
@@ -4980,20 +4718,16 @@ class SuperATR:
                 and prev_close < prev_upper_band
                 and upper_raw >= self.sats_upper_core
             )
-
             new_lower_core = self.sats_lower_core if lower_hold else lower_raw
             new_upper_core = self.sats_upper_core if upper_hold else upper_raw
             new_lower_anchor_w = self.sats_lower_anchor_w if (lower_hold and lower_live) else lower_w
             new_upper_anchor_w = self.sats_upper_anchor_w if (upper_hold and upper_live) else upper_w
-
             self.sats_lower_core, self.sats_upper_core = new_lower_core, new_upper_core
             self.sats_lower_anchor_w, self.sats_upper_anchor_w = new_lower_anchor_w, new_upper_anchor_w
-
             lower_relax = (SATS_RATCHET_RELAX * max(0.0, lower_w - (self.sats_lower_anchor_w or lower_w))
                            if lower_live else 0.0)
             upper_relax = (SATS_RATCHET_RELAX * max(0.0, upper_w - (self.sats_upper_anchor_w or upper_w))
                            if upper_live else 0.0)
-
             lower_band = max(lower_raw, new_lower_core - lower_relax)
             upper_band = min(upper_raw, new_upper_core + upper_relax)
             self.sats_lower_band = lower_band
@@ -5001,10 +4735,8 @@ class SuperATR:
         else:
             self.sats_lower_band = None
             self.sats_upper_band = None
-
         price_flip_up   = (prev_trend == -1 and prev_upper_band is not None and c > prev_upper_band)
         price_flip_down = (prev_trend ==  1 and prev_lower_band is not None and c < prev_lower_band)
-
         trend_age = bar_idx - self.sats_trend_start_bar
         trend_side_q   = up_dir_q   if prev_trend ==  1 else down_dir_q
         counter_side_q = down_dir_q if prev_trend ==  1 else up_dir_q
@@ -5020,10 +4752,8 @@ class SuperATR:
             char_flip_up   = cf_base and prev_trend == -1 and c > ref_close
         else:
             char_flip_up = char_flip_down = False
-
         final_flip_up   = price_flip_up   or char_flip_up
         final_flip_down = price_flip_down or char_flip_down
-
         self.sats_st_trend_prev2 = self.sats_st_trend_prev
         self.sats_st_trend_prev  = prev_trend
         if final_flip_up:     new_trend = 1
@@ -5033,11 +4763,9 @@ class SuperATR:
             self.sats_trend_start_bar = bar_idx
             self.sats_reentries_this_trend = 0
         self.sats_st_trend = new_trend
-
         sats_flip_up   = (new_trend ==  1 and prev_trend == -1)
         sats_flip_down = (new_trend == -1 and prev_trend ==  1)
         self.last_closed_sats_flip_up = bool(sats_flip_up and is_warmed_up)
-
         if len(highs) >= 2 * SATS_PIVOT_LEN + 1:
             p_idx = len(highs) - 1 - SATS_PIVOT_LEN
             ph = highs[p_idx]
@@ -5050,7 +4778,6 @@ class SuperATR:
                     and all(pl < lows[p_idx + j] for j in range(1, SATS_PIVOT_LEN + 1))):
                 self.sats_last_pivot_low = pl
                 self.sats_last_pivot_low_bar = bar_idx - SATS_PIVOT_LEN
-
         valid_low_pivot = (
             self.sats_last_pivot_low is not None
             and (bar_idx - self.sats_last_pivot_low_bar) <= SATS_PIVOT_MAX_AGE
@@ -5061,10 +4788,8 @@ class SuperATR:
             and (bar_idx - self.sats_last_pivot_high_bar) <= SATS_PIVOT_MAX_AGE
             and self.sats_last_pivot_high > c
         )
-
         reentry_high = max(highs[-SATS_REENTRY_LEN - 1:-1]) if len(highs) >= SATS_REENTRY_LEN + 1 else None
         reentry_low  = min(lows[-SATS_REENTRY_LEN - 1:-1])  if len(lows)  >= SATS_REENTRY_LEN + 1 else None
-
         dir_tqi = up_sig_tqi if new_trend == 1 else down_sig_tqi
         r_vals = sorted([SATS_TP1_R, SATS_TP2_R, SATS_TP3_R])
         fixed_tp1_r, fixed_tp2_r, fixed_tp3_r = r_vals[0], r_vals[1], r_vals[2]
@@ -5085,7 +4810,6 @@ class SuperATR:
         else:
             tp1_floor = tp2_floor = tp3_floor = 0.0
             live_tp1_r, live_tp2_r, live_tp3_r = fixed_tp1_r, fixed_tp2_r, fixed_tp3_r
-
         is_buy_dir = (new_trend == 1)
         if len(closes) >= 4 and raw_atr and raw_atr > 0:
             dir_move = (c - closes[-4]) if is_buy_dir else (closes[-4] - c)
@@ -5124,7 +4848,6 @@ class SuperATR:
             + (16.0 if (SATS_USE_STRUCTURE and pivot_avail) else 0.0)
         )
         bd_total = 100.0 * (mom_score + er_score + v_score + rsi_score + struct_score + break_score) / score_avail_max
-
         closed_this_bar = False
         trd = self.sats_trade
         if trd['active'] and bar_idx > trd['entry_bar']:
@@ -5158,7 +4881,6 @@ class SuperATR:
                 self.sats_last_exit_bar = bar_idx
                 trd['active'] = False
                 closed_this_bar = True
-
         raw_buy  = bool(sats_flip_up   and is_warmed_up)
         raw_sell = bool(sats_flip_down and is_warmed_up)
         reentry_ready = (
@@ -5174,7 +4896,6 @@ class SuperATR:
         re_sell = bool(reentry_ready and new_trend == -1 and reentry_low  is not None and c < reentry_low)
         want_long  = raw_buy  or re_buy
         want_short = raw_sell or re_sell
-
         sats_confirmed_buy = False
         if (want_long or want_short) and (not trd['active']) and raw_atr and raw_atr > 0:
             direction = 1 if want_long else -1
@@ -5191,7 +4912,6 @@ class SuperATR:
                 if len(self.sats_score_hist) > SATS_GRADE_HIST:
                     self.sats_score_hist.pop(0)
                     self.sats_tqi_hist.pop(0)
-
             mt = self.mintick if self.mintick > 0 else 0.01
             new_entry = _round_tick(c)
             pivot_usable = valid_low_pivot if direction == 1 else valid_high_pivot
@@ -5238,7 +4958,6 @@ class SuperATR:
                 if is_reentry:
                     self.sats_reentries_this_trend += 1
                 sats_confirmed_buy = (direction == 1)
-
         self.last_closed_sats_confirmed_buy = sats_confirmed_buy
         self.sats_prev_close = c
         self.sats_close_history.append(c)
@@ -5253,7 +4972,6 @@ class SuperATR:
         self.sats_last_vol_z = float(vol_z)
         self.sats_last_er = float(er)
         self.sats_bar_counter += 1
-
     def _commit(self, o, h, l, c, volume=0.0, bar_date=None):
         prev_algo_trend = self.algo_trend
         st = self._calc(o, h, l, c)
@@ -5270,14 +4988,11 @@ class SuperATR:
         self.current_bar = None
         self.signal_fired_this_bar = False
         self.ut_buy_latched = False
-
         bullish_shift_this_bar = (self.algo_trend == 1 and prev_algo_trend == -1)
         self.last_closed_algo_flip_up = bullish_shift_this_bar
-
         self._sats_update_closed_bar(o, h, l, c, volume, bar_date)
         sats_confirmed_this_bar = self.last_closed_sats_confirmed_buy
         sats_flip_this_bar = self.last_closed_sats_flip_up
-
         # مطابق 100% لسطر Pine:
         # bool confluenceEntry = bullishShift and (sats_confirmedBuy or sats_confirmedBuy[1])
         self.confluence_entry_ready = bool(
@@ -5301,11 +5016,9 @@ class SuperATR:
             self.pending_tp = None
             self.pending_signal_bar_date = None
             self.confluence_entry_bar_date = None
-
         self.sats_flipped_prev_bar = sats_flip_this_bar
         self.sats_confirmed_buy_prev_bar = sats_confirmed_this_bar
         self.algo_flipped_prev_bar = bullish_shift_this_bar
-
     def prime(self, df, is_crypto=False, strict=True):
         self.is_crypto = bool(is_crypto)
         if df is None or df.empty:
@@ -5344,14 +5057,12 @@ class SuperATR:
             self.confluence_entry_ready = False
             self.confluence_entry_bar_date = None
         return True
-
     def _session_date(self, timestamp):
         try:
             if getattr(self, 'is_crypto', False): return timestamp.astimezone(timezone.utc).date()
             return timestamp.astimezone(ET).date()
         except Exception:
             return timestamp.date() if hasattr(timestamp, 'date') else datetime.now(ET).date()
-
     def update_bar(self, price, timestamp):
         trade_date = self._session_date(timestamp)
         if self.current_bar is not None and self.current_bar.get('date') != trade_date:
@@ -5363,7 +5074,6 @@ class SuperATR:
             self.current_bar['h'] = max(self.current_bar['h'], price)
             self.current_bar['l'] = min(self.current_bar['l'], price)
             self.current_bar['c'] = price
-
     def on_trade(self, price, timestamp):
         trade_date = self._session_date(timestamp)
         if self.current_bar is not None and self.current_bar.get('date') != trade_date:
@@ -5431,7 +5141,6 @@ _news_pool = ThreadPoolExecutor(max_workers=6)
 _news_refresh_inflight = set()
 _news_translate_cache = {}
 _name_cache = {}
-
 STRUCTURAL_KEYWORDS = [
     "fraud", "bankruptcy", "delisting", "regulatory ban", "sec investigation",
     "ceo resign", "ceo arrested", "accounting fraud", "insolvency", "default",
@@ -5448,18 +5157,15 @@ CYCLICAL_KEYWORDS = [
 SEVERITY_RANK = {'STRUCTURAL': 3, 'CYCLICAL': 2, 'NORMAL': 1}
 BLACKLIST_DATE = None
 BLACKLIST = set()
-
 def _reset_blacklist_if_new_day():
     global BLACKLIST_DATE, BLACKLIST
     today = datetime.now(ET).date()
     if BLACKLIST_DATE != today:
         BLACKLIST_DATE = today
         BLACKLIST.clear()
-
 def is_blacklisted(t):
     _reset_blacklist_if_new_day()
     return t in BLACKLIST
-
 def add_to_blacklist(ticker, reason=""):
     _reset_blacklist_if_new_day()
     BLACKLIST.add(ticker)
@@ -5468,7 +5174,6 @@ def add_to_blacklist(ticker, reason=""):
     _save_daily_state()
     if reason:
         print(f"   ⛔ {ticker} ➔ blacklist ({reason})")
-
 def translate(text):
     if not text: return ""
     if text in _news_translate_cache: return _news_translate_cache[text]
@@ -5486,7 +5191,6 @@ def translate(text):
     except Exception:
         pass
     return text
-
 def classify_title(title):
     tl = (title or "").lower()
     neg = ["fall", "drop", "plunge", "tumble", "slide", "sink", "crash", "warn", "cut", "downgrade", "miss",
@@ -5500,7 +5204,6 @@ def classify_title(title):
     if n > p: return "NEG"
     if p > n: return "POS"
     return "NEUTRAL"
-
 def classify_news_severity(headline):
     tl = (headline or "").lower()
     for k in STRUCTURAL_KEYWORDS:
@@ -5508,7 +5211,6 @@ def classify_news_severity(headline):
     for k in CYCLICAL_KEYWORDS:
         if k in tl: return "CYCLICAL"
     return "NORMAL"
-
 def aggregate_severity(headlines):
     max_sev = "NORMAL"
     for h in headlines:
@@ -5517,12 +5219,10 @@ def aggregate_severity(headlines):
             if SEVERITY_RANK[sev] > SEVERITY_RANK[max_sev]:
                 max_sev = sev
     return max_sev
-
 def _news_query_for(ticker):
     if _is_crypto(ticker):
         return CRYPTO_NEWS_QUERIES.get(ticker, f"{ticker.split('/')[0]} crypto news")
     return FULL_WATCHLIST.get(ticker, f"{ticker} stock news")
-
 def get_company_name(ticker):
     if _is_crypto(ticker): return ticker.split('/')[0]
     if ticker in _name_cache: return _name_cache[ticker]
@@ -5534,7 +5234,6 @@ def get_company_name(ticker):
         pass
     _name_cache[ticker] = name
     return name
-
 def _headline_matches_ticker(ticker, headline):
     if _is_crypto(ticker): return ticker.split('/')[0].upper() in headline.upper()
     hl = headline.upper()
@@ -5544,7 +5243,6 @@ def _headline_matches_ticker(ticker, headline):
         first = name.split()[0].upper()
         if len(first) >= 3 and first in hl: return True
     return False
-
 def _fetch_news_live(ticker):
     q = _news_query_for(ticker)
     headlines = []
@@ -5591,7 +5289,6 @@ def _fetch_news_live(ticker):
             break
     severity = aggregate_severity(headlines) if final == "NEG" else "NORMAL"
     return final, f"[{final}|{neg}N/{pos}P/{neu}U] {safe_truncate(translate(main_h), 220)}", severity
-
 def fetch_news_items_detailed(ticker, max_items=12):
     now_utc = datetime.now(timezone.utc)
     items = []
@@ -5655,7 +5352,6 @@ def fetch_news_items_detailed(ticker, max_items=12):
         unique.append(it)
     unique.sort(key=lambda x: x['published'], reverse=True)
     return unique[:max_items]
-
 def get_full_news_bundle(ticker, max_items=12):
     t0 = time.time()
     items = fetch_news_items_detailed(ticker, max_items=max_items)
@@ -5681,25 +5377,21 @@ def get_full_news_bundle(ticker, max_items=12):
         'max_severity': max_sev, 'latest_age_hours': items[0]['age_hours'] if items else None,
         'fetch_seconds': fs, 'fetched_at': datetime.now(ET).strftime('%H:%M:%S')
     }
-
 def _store_news(ticker, code, headline, severity="NORMAL"):
     NEWS_CACHE[ticker] = {'ts': time.time(), 'code': code, 'headline': headline, 'severity': severity}
-
 def _refresh_single_news(ticker):
     try:
         code, headline, sev = _fetch_news_live(ticker)
         _store_news(ticker, code, headline, sev)
     finally:
         _news_refresh_inflight.discard(ticker)
-
 def warm_news_cache_parallel(tickers, label="warmup"):
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=10) as ex:
         results = list(ex.map(_fetch_news_live, tickers))
     for t, (code, headline, sev) in zip(tickers, results):
         _store_news(t, code, headline, sev)
-    print(f"   📰 {label}: {len(tickers)} أصل في {time.time() - t0:.1f}s")
-
+    print(f"    {label}: {len(tickers)} أصل في {time.time() - t0:.1f}s")
 def start_news_cache_refresher(tickers, interval_sec=8 * 60):
     def loop():
         while True:
@@ -5707,7 +5399,6 @@ def start_news_cache_refresher(tickers, interval_sec=8 * 60):
             try: warm_news_cache_parallel(tickers, label="refresh")
             except Exception as e: print(f"   ⚠️ news refresh: {e}")
     threading.Thread(target=loop, daemon=True).start()
-
 def get_news(ticker):
     cached = NEWS_CACHE.get(ticker)
     if cached:
@@ -5719,7 +5410,6 @@ def get_news(ticker):
     code, headline, sev = _fetch_news_live(ticker)
     _store_news(ticker, code, headline, sev)
     return code, headline, sev
-
 def ensure_fresh_news(ticker):
     cached = NEWS_CACHE.get(ticker)
     need_fetch = (cached is None) or ((time.time() - cached.get('ts', 0)) >= NEWS_CACHE_TTL)
@@ -5730,7 +5420,6 @@ def ensure_fresh_news(ticker):
         except Exception as e:
             print(f"   ⚠️ ensure_fresh_news {ticker}: {e}")
     return get_news(ticker)
-
 def _fetch_fundamental(ticker):
     v = {"decision": "PASS", "reasons": [], "data": {}}
     try:
@@ -5785,7 +5474,6 @@ def _fetch_fundamental(ticker):
     except Exception as e:
         v['reasons'].append(f"⚠️ فشل الجلب: {e}")
     return v
-
 def get_fundamental_verdict(ticker):
     if _is_crypto(ticker): return {"decision": "PASS", "reasons": ["(كريبتو)"], "data": {}}
     if not FUNDAMENTAL_ENABLED: return {"decision": "PASS", "reasons": ["(معطّل)"], "data": {}}
@@ -5806,7 +5494,6 @@ def get_fundamental_verdict(ticker):
     except Exception:
         pass
     return verdict
-
 # ─── فلتر الذكاء الاصطناعي الصباحي (يعمل مرة واحدة 9:00 صباحاً بتوقيت نيويورك) ───
 def _get_premarket_price_for_ai(sym, fallback_close):
     px = None
@@ -5824,7 +5511,6 @@ def _get_premarket_price_for_ai(sym, fallback_close):
     if px is None or px <= 0:
         px = float(fallback_close or 0)
     return round(float(px), 4) if px else 0.0
-
 # ═══════════════════════════════════════════════════════════════════════════
 # رصد القمم والقيعان والمناطق (يومي ثانوي / أسبوعي / شهري)   للرصد فقط
 # يُركَّب تلقائياً بواسطة apply_levels_patch.py فوق الدالة:  def _gather_ai_candidate_brief(sym):
@@ -5832,7 +5518,6 @@ def _get_premarket_price_for_ai(sym, fallback_close):
 # في الرسالة المرسلة للذكاء الاصطناعي، وأي خطأ فيه يرجع حالة "unavailable" بدون ما يوقف البوت.
 # يعتمد فقط على: pd, time, _fetch_yfinance_bars, _is_crypto (كلها موجودة في ملفك).
 # ═══════════════════════════════════════════════════════════════════════════
-
 LEVELS_ENABLED            = True
 LEVELS_FETCH_BARS         = 1300   # ~5 سنوات يومي (يكفي للأسبوعي والشهري)
 LEVELS_DAILY_PIVOT_N      = 3      # شمعة مقارنة بـ 3 قبلها و3 بعدها (مثل SATS)
@@ -5849,11 +5534,8 @@ LEVELS_BREAKOUT_MAX_PCT   = 3.0    # اختراق حديث: السعر فوق ا
 LEVELS_BREAKOUT_LOOKBACK  = 5      # كان تحت المنطقة خلال آخر 5 شموع
 LEVELS_MIN_ROOM_PCT       = 5.0    # أقل مساحة صعود تعتبر "كافية"
 LEVELS_CACHE_TTL_SEC      = 1800
-
 _levels_cache = {}
 _LV_TF_NAME = {1: 'daily_minor', 2: 'weekly', 3: 'monthly'}
-
-
 def _lv_pivots(highs, lows, n):
     """قمم وقيعان: الشمعة أعلى/أدنى من n شموع على كل جانب."""
     out = []
@@ -5867,8 +5549,6 @@ def _lv_pivots(highs, lows, n):
                 and all(l < lows[i + j] for j in range(1, n + 1))):
             out.append(float(l))
     return out
-
-
 def _lv_resample(df, freq, is_crypto):
     """تجميع اليومي إلى أسبوعي (W-FRI) أو شهري (M) → (highs, lows)."""
     ts = pd.to_datetime(df['timestamp'])
@@ -5877,8 +5557,6 @@ def _lv_resample(df, freq, is_crypto):
                        index=pd.DatetimeIndex(ts))
     g = tmp.groupby(tmp.index.to_period(freq)).agg({'high': 'max', 'low': 'min'})
     return g['high'].tolist(), g['low'].tolist()
-
-
 def _lv_build_zones(levels):
     """levels = [(price, tf_rank, is_daily)] → مناطق: قمتين/قاعين متقاربين يندمجوا في منطقة واحدة."""
     levels = sorted(levels, key=lambda x: x[0])
@@ -5904,8 +5582,6 @@ def _lv_build_zones(levels):
             'strong': bool(rank >= 2 or touches >= LEVELS_STRONG_TOUCHES),
         })
     return zones
-
-
 def _lv_zone_out(z, dist):
     return {
         'from': round(z['low'], 4), 'to': round(z['high'], 4),
@@ -5915,8 +5591,6 @@ def _lv_zone_out(z, dist):
         'touches': int(z['touches']),
         'strong': bool(z['strong']),
     }
-
-
 def _levels_load(sym):
     """يرجع (zones, closes) من الكاش أو يبنيهم من البيانات. None لو البيانات غير كافية."""
     now = time.time()
@@ -5930,7 +5604,6 @@ def _levels_load(sym):
     dh = pd.to_numeric(df['high'], errors='coerce').tolist()
     dl = pd.to_numeric(df['low'], errors='coerce').tolist()
     closes = pd.to_numeric(df['close'], errors='coerce').tolist()
-
     levels = []
     lo = max(0, len(dh) - LEVELS_DAILY_LOOKBACK)
     for p in _lv_pivots(dh[lo:], dl[lo:], LEVELS_DAILY_PIVOT_N):
@@ -5952,8 +5625,6 @@ def _levels_load(sym):
     zones = _lv_build_zones(levels)
     _levels_cache[sym] = {'ts': now, 'zones': zones, 'closes': closes[-30:]}
     return zones, closes[-30:]
-
-
 def _levels_context(sym, price=None):
     """
     الحقل الذي يُضاف لكل مرشح في رسالة الذكاء الاصطناعي:
@@ -5972,7 +5643,6 @@ def _levels_context(sym, price=None):
         px = float(price) if (price and float(price) > 0) else float(closes[-1])
         pad = LEVELS_ZONE_PAD_PCT / 100.0
         prev_close = closes[-6] if len(closes) >= 6 else closes[0]
-
         resist, support = [], []
         for z in zones:
             if z['low'] * (1 - pad) <= px <= z['high'] * (1 + pad):
@@ -5990,13 +5660,11 @@ def _levels_context(sym, price=None):
                 support.append(((px / z['high'] - 1.0) * 100.0, z))
         resist.sort(key=lambda x: x[0])
         support.sort(key=lambda x: x[0])
-
         n_res = resist[0] if resist else None
         n_sup = support[0] if support else None
         strong_res = next((r for r in resist if r[1]['strong']), None)
         room = round(strong_res[0], 2) if strong_res else None   # None = مفيش سقف قوي فوق
         any_res_dist = n_res[0] if n_res else None
-
         # ── حالة السعر بالنسبة للسقف ──
         if strong_res and strong_res[0] <= LEVELS_UNDER_STRONG_PCT:
             state = 'DIRECTLY_UNDER_STRONG_RESISTANCE'
@@ -6004,13 +5672,11 @@ def _levels_context(sym, price=None):
             state = 'NEAR_RESISTANCE'
         else:
             state = 'FAR_FROM_RESISTANCE'
-
         # ── على دعم؟ ──
         on_support, support_quality = False, None
         if n_sup and n_sup[0] <= LEVELS_SUPPORT_NEAR_PCT:
             on_support = True
             support_quality = 'strong' if (n_sup[1]['strong'] or n_sup[1]['touches'] >= 2) else 'weak'
-
         # ── اختراق حديث لمنطقة والسعر لسه فوقها بقليل؟ ──
         breakout = False
         recent = closes[-(LEVELS_BREAKOUT_LOOKBACK + 1):-1]
@@ -6021,7 +5687,6 @@ def _levels_context(sym, price=None):
                     and min(recent) <= z['high'] * (1 + pad):
                 breakout = True
                 break
-
         room_ok = (room is None) or (room >= LEVELS_MIN_ROOM_PCT)
         if state == 'DIRECTLY_UNDER_STRONG_RESISTANCE':
             ctx, hint = 'BLOCKED_UNDER_STRONG_RESISTANCE', 'LOW'
@@ -6038,7 +5703,6 @@ def _levels_context(sym, price=None):
             ctx, hint = 'APPROACHING_RESISTANCE', 'LOW'
         else:
             ctx, hint = 'MID_RANGE_NO_CLEAR_LEVEL', 'MEDIUM'
-
         return {
             'status': 'ok',
             'price_used': round(px, 4),
@@ -6053,8 +5717,6 @@ def _levels_context(sym, price=None):
         }
     except Exception as e:
         return {'status': 'unavailable', 'reason': f'error:{str(e)[:60]}'}
-
-
 # ───────────────────────────────────────────────────────────────────────────
 # قواعد الترتيب التي تُحقن في رسالة الذكاء الاصطناعي (إلزامية في الترتيب)
 # ───────────────────────────────────────────────────────────────────────────
@@ -6079,8 +5741,6 @@ LEVELS_AI_RULES = (
     "- If levels_context.status is not 'ok' for a symbol, treat it as MEDIUM and say in reason_ar that levels were unavailable.\n"
     "- reason_ar must mention the level situation in a few words (e.g. on weekly support, ceiling 7% above).\n\n"
 )
-
-
 def _levels_inject_rules(prompt):
     """يحقن قواعد الترتيب قبل DECISION RULES. لو لم يجد العلامة يضعها في البداية (لا يفشل أبداً)."""
     try:
@@ -6093,16 +5753,12 @@ def _levels_inject_rules(prompt):
         return LEVELS_AI_RULES + prompt
     except Exception:
         return prompt
-
-
 # ───────────────────────────────────────────────────────────────────────────
 # مراجعة البوت بعد رد الذكاء الاصطناعي (الحارس): البوت يراجع كل قرار بأرقامه هو
 # ───────────────────────────────────────────────────────────────────────────
 LEVELS_GUARD_ENABLED       = True
 LEVELS_GUARD_SUPPORT_MAX_PCT = 5.0   # أبعد دعم مقبول لحد دخول DIP_ONLY
 LEVELS_RUNNER_MIN_ROOM_PCT = 8.0
-
-
 def _levels_guard_item(item, brief):
     """
     يراجع قرار الذكاء الاصطناعي لسهم واحد (بعد _sanitize الأصلي) ويصحح فقط ما يخالف المستويات:
@@ -6122,7 +5778,6 @@ def _levels_guard_item(item, brief):
         return item
     if item.get('decision') == 'VETO':
         return item
-
     notes = []
     ref = float(item.get('premarket_price') or item.get('ref_close') or 0)
     atr_pct = float(brief.get('atr_pct') or 0)
@@ -6132,7 +5787,6 @@ def _levels_guard_item(item, brief):
     ctx = lc.get('entry_context')
     room = lc.get('room_to_strong_resistance_pct')
     open_air = bool(lc.get('open_air_above'))
-
     def _sup_entry():
         """حد دخول من الدعم لو الدعم قريب ومنطقي، وإلا None."""
         if not sup or ref <= 0:
@@ -6141,7 +5795,6 @@ def _levels_guard_item(item, brief):
             return None
         mx = round(float(sup['to']), 4)
         return mx if (ref * 0.85) <= mx <= (ref * 1.05) else None
-
     # 1) تحت سقف قوي مباشرة: ممنوع APPROVE
     if ctx == 'BLOCKED_UNDER_STRONG_RESISTANCE' and item['decision'] == 'APPROVE':
         mx = _sup_entry()
@@ -6158,7 +5811,6 @@ def _levels_guard_item(item, brief):
         if mx and (cur is None or not (float(sup['from']) * 0.99 <= float(cur) <= float(sup['to']) * 1.01)):
             item['max_entry_price'] = mx
             notes.append('حد الدخول من الدعم')
-
     if item['decision'] == 'VETO':
         item['profit_mode'] = item.get('profit_mode') or 'DEFENSIVE'
     else:
@@ -6172,7 +5824,6 @@ def _levels_guard_item(item, brief):
             pm = 'BALANCED'
             notes.append('خُفّض من RUNNER: المساحة محدودة')
         item['profit_mode'] = pm
-
         # 4) الهدف الأول لا يتخطى أول سقف قوي
         tgt = item.get('first_target_price')
         nsr = lc.get('next_strong_resistance') or lc.get('nearest_resistance')
@@ -6184,15 +5835,12 @@ def _levels_guard_item(item, brief):
                 if new_t < float(tgt) - 1e-9:
                     item['first_target_price'] = new_t
                     notes.append('الهدف عند السقف')
-
     if notes:
         core = safe_truncate(str(item.get('reason_ar') or ''), 70)
         item['reason_ar'] = f"{core} | " + "؛ ".join(notes)
         item['levels_guard'] = notes
         print(f"   levels-guard {item.get('symbol')}: " + " / ".join(notes))
     return item
-
-
 def _sanitize_ai_plan_item(raw_item, brief):
     """غلاف: الدالة الأصلية (أُعيدت تسميتها _sanitize_ai_plan_item_orig) ثم مراجعة المستويات."""
     item = _sanitize_ai_plan_item_orig(raw_item, brief)
@@ -6201,16 +5849,12 @@ def _sanitize_ai_plan_item(raw_item, brief):
     except Exception as e:
         print(f"   levels-guard error {brief.get('symbol')}: {str(e)[:80]}")
         return item
-
-
 def _levels_order_key(x):
     """ترتيب نهائي يفرضه البوت: المستبعدون آخر القائمة، ثم HIGH ثم MEDIUM ثم LOW، وداخل كل مجموعة ترتيب الذكاء الاصطناعي."""
     tier = {'HIGH': 0, 'MEDIUM': 1, 'LOW': 2}.get(x.get('levels_hint'), 1)
     if not (LEVELS_ENABLED and LEVELS_GUARD_ENABLED):
         tier = 0
     return (1 if x['decision'] == 'VETO' else 0, tier, x['ai_rank'], x['symbol'])
-
-
 def _gather_ai_candidate_brief(sym):
     w = watchlist.get(sym) or {}
     sa = w.get('superatr')
@@ -6218,7 +5862,6 @@ def _gather_ai_candidate_brief(sym):
     rm = w.get('rank_meta') or {}
     sec = _resolve_unified_sector(sym)
     cls = _classify_asset(sym)
-
     last_close = float(getattr(sa, 'pending_entry_price', None) or getattr(sa, 'prev_close', None) or 0.0)
     ret_1d = ret_5d = ret_20d = avg_vol20 = dollar_vol = dist_52w = None
     try:
@@ -6242,18 +5885,15 @@ def _gather_ai_candidate_brief(sym):
                 dist_52w = round((last_close / h52 - 1.0) * 100.0, 2)
     except Exception:
         pass
-
     pre_px = _get_premarket_price_for_ai(sym, last_close)
     gap_pct = round((pre_px / last_close - 1.0) * 100.0, 2) if (last_close > 0 and pre_px > 0) else 0.0
     atr_pct = round((atr / last_close * 100.0), 2) if (last_close > 0 and atr > 0) else float(rm.get('atr_pct') or 0.0)
     sp = ((_bridge_diag.get('stage2') or {}).get('spreads') or {}).get(sym)
-
     fv = get_fundamental_verdict(sym)
     bundle = _get_bundle_cached(sym, max_items=10, ttl=120) or {}
     headlines = []
     for it in (bundle.get('items') or [])[:10]:
         headlines.append(f"[{it.get('age_hours', '?')}h|{it.get('sentiment', '?')}|{it.get('source', '')}] {safe_truncate(it.get('title', ''), 120)}")
-
     brief = {
         'symbol': sym,
         'asset_type': cls,
@@ -6306,7 +5946,6 @@ def _ai_trade_history():
     except Exception as e:
         print(f"   ⚠️ AI trade history: {e}")
     return out
-
 def _build_ai_morning_prompt(briefs, vix_val=None, qqq_trend=0):
     _AI_TIMING_A = "about 09:00 ET, 30 minutes before the US open"
     _AI_TIMING_B = ("Approved orders are placed during the NEXT session only after the price dips "
@@ -6372,7 +6011,6 @@ def _build_ai_morning_prompt(briefs, vix_val=None, qqq_trend=0):
         f"CANDIDATES DATA:\n{json.dumps(briefs, ensure_ascii=False)}"
     )
     return _levels_inject_rules(instructions)
-
 def _extract_json_payload(raw_text):
     txt = str(raw_text or "").strip()
     if not txt:
@@ -6390,7 +6028,6 @@ def _extract_json_payload(raw_text):
         except Exception:
             pass
     return None
-
 def _call_gemini_morning_api(prompt_text):
     if not GEMINI_API_KEY:
         return None, "missing_gemini_api_key"
@@ -6399,7 +6036,6 @@ def _call_gemini_morning_api(prompt_text):
         "Content-Type": "application/json",
         "x-goog-api-key": GEMINI_API_KEY,
     }
-
     def _post(use_search):
         body = {
             "contents": [{"parts": [{"text": prompt_text}]}],
@@ -6410,12 +6046,9 @@ def _call_gemini_morning_api(prompt_text):
         else:
             body["generationConfig"]["responseMimeType"] = "application/json"
         return requests.post(url, headers=headers, json=body, timeout=AI_TIMEOUT_SEC)
-
     r = _post(AI_USE_GOOGLE_SEARCH)
-
     if r.status_code != 200:
         return None, f"gemini_http_{r.status_code}: {r.text[:180]}"
-
     try:
         data = r.json()
         cands = data.get("candidates") or []
@@ -6427,7 +6060,6 @@ def _call_gemini_morning_api(prompt_text):
         return parsed, "ok"
     except Exception as e:
         return None, f"gemini_parse_exc: {str(e)[:120]}"
-
 def _sanitize_ai_plan_item_orig(raw_item, brief):
     sym = brief['symbol']
     last_c = float(brief.get('last_close') or 0)
@@ -6435,20 +6067,16 @@ def _sanitize_ai_plan_item_orig(raw_item, brief):
     ref_px = pre_px if pre_px > 0 else last_c
     atr = float(brief.get('atr') or 0)
     atr_pct = float(brief.get('atr_pct') or 0)
-
     dec = str(raw_item.get('decision') or 'APPROVE').strip().upper()
     if dec not in ('APPROVE', 'DIP_ONLY', 'VETO'):
         dec = 'APPROVE'
-
     try:
         rank_i = max(1, int(raw_item.get('ai_rank') or 99))
     except Exception:
         rank_i = 99
-
     pm = str(raw_item.get('profit_mode') or 'BALANCED').strip().upper()
     if pm not in ('RUNNER', 'BALANCED', 'DEFENSIVE'):
         pm = 'BALANCED'
-
     max_entry = None
     if dec == 'DIP_ONLY':
         try:
@@ -6459,7 +6087,6 @@ def _sanitize_ai_plan_item_orig(raw_item, brief):
                 dec = 'APPROVE'
         except Exception:
             dec = 'APPROVE'
-
     entry_base = max_entry if (dec == 'DIP_ONLY' and max_entry) else ref_px
     min_t1_pct = max(AI_MIN_FIRST_TARGET_PCT, AI_MIN_FIRST_TARGET_ATR * atr_pct)
     first_target = None
@@ -6471,7 +6098,6 @@ def _sanitize_ai_plan_item_orig(raw_item, brief):
             first_target = round(max(floor_t1, min(t1, ceil_t1)), 4)
     except Exception:
         first_target = None
-
     reason_ar = safe_truncate(str(raw_item.get('reason_ar') or '').strip(), 95)
     return {
         'symbol': sym,
@@ -6486,9 +6112,7 @@ def _sanitize_ai_plan_item_orig(raw_item, brief):
         'user_override': False,
         'at': datetime.now(ET).isoformat(),
     }
-
 _last_ai_briefs = {}
-
 def run_ai_morning_filter(ready_syms):
     if not AI_FILTER_ENABLED:
         return False, {}, "ai_filter_disabled"
@@ -6496,7 +6120,6 @@ def run_ai_morning_filter(ready_syms):
         return False, {}, "missing_gemini_api_key"
     if not ready_syms:
         return True, {}, "no_ready_candidates"
-
     syms_batch = list(ready_syms)[:AI_FILTER_MAX_CANDIDATES]
     briefs = []
     with ThreadPoolExecutor(max_workers=min(6, max(1, len(syms_batch)))) as ex:
@@ -6513,14 +6136,12 @@ def run_ai_morning_filter(ready_syms):
             briefs.append(brief_map[s])
     if not briefs:
         return False, {}, "no_briefs_collected"
-
     vix_val = None
     qqq_trend = 0
     try: vix_val = current_vix()
     except Exception: pass
     try: qqq_trend, _ = _get_benchmark_trend(PROFIT_MARKET_INDEX)
     except Exception: pass
-
     global _last_ai_briefs
     _last_ai_briefs = {b['symbol']: b for b in briefs}   # لتقرير تيليجرام التفصيلي (قراءة فقط)
     prompt = _build_ai_morning_prompt(briefs, vix_val=vix_val, qqq_trend=qqq_trend)
@@ -6531,16 +6152,13 @@ def run_ai_morning_filter(ready_syms):
         parsed, status = None, f"gemini_exc: {str(e)[:120]}"
     if parsed is None:
         return False, {}, status
-
     raw_list = parsed.get('candidates') if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
     if not isinstance(raw_list, list):
         return False, {}, "invalid_candidates_list"
-
     by_sym = {}
     for item in raw_list:
         if isinstance(item, dict) and item.get('symbol'):
             by_sym[str(item['symbol']).strip().upper()] = item
-
     plan = {}
     next_fallback_rank = 1
     for b in briefs:
@@ -6548,17 +6166,14 @@ def run_ai_morning_filter(ready_syms):
         raw_item = by_sym.get(s) or {'symbol': s, 'decision': 'APPROVE', 'ai_rank': 50 + next_fallback_rank, 'profit_mode': 'BALANCED', 'reason_ar': 'مرشح فني مقبول'}
         next_fallback_rank += 1
         plan[s] = _sanitize_ai_plan_item(raw_item, b)
-
     # إعادة ترقيم الرتب بشكل نظيف متسلسل (1..N) مع إبقاء المستبعدين في الآخر
     ordered = sorted(plan.values(), key=_levels_order_key)
     for idx, item in enumerate(ordered, start=1):
         item['ai_rank'] = idx
-
     n_app = sum(1 for x in plan.values() if x['decision'] == 'APPROVE')
     n_dip = sum(1 for x in plan.values() if x['decision'] == 'DIP_ONLY')
     n_vet = sum(1 for x in plan.values() if x['decision'] == 'VETO')
     now_et = datetime.now(ET)
-
     with _state_lock:
         old_plan = _daily_state.get('ai_plan') or {}
         for s, item in plan.items():
@@ -6581,7 +6196,6 @@ def run_ai_morning_filter(ready_syms):
         }
     _save_daily_state()
     return True, plan, "ok"
-
 # ==============================================================================
 # PART 8 / 12: DATABASE, COMPLIANCE & CONFIRMED EXIT LOGIC (قاعدة البيانات ومنطق الخروج)
 # ==============================================================================
@@ -6642,10 +6256,8 @@ def init_db():
     conn.execute('''CREATE TABLE IF NOT EXISTS bot_kv (k TEXT PRIMARY KEY, v TEXT)''')
     conn.commit()
     conn.close()
-
 def is_trading_day(d):
     return is_trading_day_safe(d)
-
 def _save_rotation_log(cycle_no, started_at, ended_at, duration, universe_size, notes=""):
     try:
         s1 = _bridge_diag.get('stage1', {})
@@ -6673,7 +6285,6 @@ def _save_rotation_log(cycle_no, started_at, ended_at, duration, universe_size, 
         conn.close()
     except Exception as e:
         print(f"   ⚠️ rotation_log save: {e}")
-
 def _save_trade_state(ticker):
     with _trades_lock:
         t = open_trades.get(ticker)
@@ -6707,7 +6318,6 @@ def _save_trade_state(ticker):
         conn.close()
     except Exception:
         pass
-
 def _cleanup_tp(ticker, trade_id):
     try:
         conn = sqlite3.connect(DB_NAME, timeout=10)
@@ -6726,23 +6336,19 @@ def _cleanup_tp(ticker, trade_id):
         _missing_pos_strikes.pop(ticker, None)
     try: _ledger_release_after_close(ticker)
     except Exception: pass
-
 def _cancel_tp_if_any(t):
     if t.get('tp_order_id'):
         try: trading.cancel_order_by_id(t['tp_order_id'])
         except Exception: pass
         t['tp_order_id'] = None
-
 # ─── درع الحماية من المخالفات: تتبع تسوية T+1 + كاش الحساب + منع Wash Trade ───
 _unsettled_lock = threading.Lock()
 _unsettled_lots = None
 _account_lock = threading.Lock()
 _account_cache = {'ts': 0.0, 'acct': None}
-
 def _invalidate_account_cache():
     with _account_lock:
         _account_cache['ts'] = 0.0
-
 def _get_account_snapshot(force=False):
     now = time.time()
     with _account_lock:
@@ -6757,7 +6363,6 @@ def _get_account_snapshot(force=False):
     except Exception:
         with _account_lock:
             return _account_cache['acct']
-
 def _next_trading_day_str(d_et):
     cand = d_et + timedelta(days=1)
     for _ in range(15):
@@ -6765,7 +6370,6 @@ def _next_trading_day_str(d_et):
             return cand.isoformat()
         cand += timedelta(days=1)
     return cand.isoformat()
-
 def _load_unsettled_lots_locked():
     global _unsettled_lots
     if _unsettled_lots is not None:
@@ -6782,7 +6386,6 @@ def _load_unsettled_lots_locked():
                         _unsettled_lots[str(k)] = fv
     except Exception:
         _unsettled_lots = {}
-
 def _prune_and_save_unsettled_locked(today_iso, force_save=False):
     changed = False
     for k in list(_unsettled_lots.keys()):
@@ -6794,7 +6397,6 @@ def _prune_and_save_unsettled_locked(today_iso, force_save=False):
             _kv_set('compliance_unsettled_lots', json.dumps(_unsettled_lots, ensure_ascii=False))
         except Exception:
             pass
-
 def _get_unsettled_equity_usd():
     if not (COMPLIANCE_GUARD_ENABLED and STRICT_T1_SETTLEMENT):
         return 0.0
@@ -6803,7 +6405,6 @@ def _get_unsettled_equity_usd():
         _load_unsettled_lots_locked()
         _prune_and_save_unsettled_locked(today_iso)
         return round(sum(float(v or 0) for k, v in _unsettled_lots.items() if k > today_iso), 4)
-
 def _record_unsettled_sale(ticker, qty, price, sale_date_et=None):
     if not (COMPLIANCE_GUARD_ENABLED and STRICT_T1_SETTLEMENT):
         return
@@ -6824,10 +6425,8 @@ def _record_unsettled_sale(ticker, qty, price, sale_date_et=None):
         _load_unsettled_lots_locked()
         _unsettled_lots[settle_iso] = round(float(_unsettled_lots.get(settle_iso) or 0) + usd, 4)
         _prune_and_save_unsettled_locked(today_iso, force_save=True)
-
 def _symbol_order_variants(ticker):
     return [ticker, ticker.replace('/', '')] if _is_crypto(ticker) else [ticker]
-
 def _get_open_orders_for_symbol(ticker):
     try:
         orders = trading.get_orders(GetOrdersRequest(
@@ -6838,7 +6437,6 @@ def _get_open_orders_for_symbol(ticker):
         return list(orders or [])
     except Exception:
         return []
-
 def _cancel_conflicting_open_orders(ticker, target_side):
     if not COMPLIANCE_GUARD_ENABLED:
         return
@@ -6849,17 +6447,15 @@ def _cancel_conflicting_open_orders(ticker, target_side):
             oside = str(getattr(o, 'side', '')).lower()
             if oside.endswith(opp_side):
                 trading.cancel_order_by_id(o.id)
-                print(f"   🛡️ [Compliance] أُلغي أمر {opp_side.upper()} متعارض لـ {ticker} (منع Wash Trade)")
+                print(f"   ️ [Compliance] أُلغي أمر {opp_side.upper()} متعارض لـ {ticker} (منع Wash Trade)")
         except Exception:
             pass
-
 def _compliance_buy_check(ticker, notional, in_rth):
     if not COMPLIANCE_GUARD_ENABLED:
         return True, "disabled"
     is_crypto = _is_crypto(ticker)
     if (not is_crypto) and USE_FRACTIONAL and (not in_rth):
         return False, "compliance_fractional_off_rth: أوامر الكسور ممنوعة خارج الجلسة الرسمية"
-
     acct = _get_account_snapshot()
     if acct is None:
         return False, "temporary: تعذّر جلب رصيد الحساب من Alpaca"
@@ -6869,20 +6465,17 @@ def _compliance_buy_check(ticker, notional, in_rth):
         crypto_st = str(getattr(acct, 'crypto_status', 'ACTIVE') or 'ACTIVE').upper()
         if crypto_st != 'ACTIVE':
             return False, f"compliance_crypto_inactive: {crypto_st}"
-
     for o in _get_open_orders_for_symbol(ticker):
         try:
             if str(getattr(o, 'side', '')).lower().endswith('buy'):
                 return False, "compliance_duplicate_open_buy: يوجد أمر شراء مفتوح لنفس الرمز"
         except Exception:
             pass
-
     reserve = max(float(MIN_CASH_RESERVE_USD), round(float(notional) * float(MIN_CASH_RESERVE_PCT), 4))
     cash_raw = float(getattr(acct, 'cash', 0) or 0)
     bp_raw = float(getattr(acct, 'buying_power', cash_raw) or cash_raw)
     unsettled = _get_unsettled_equity_usd()
     settled_by_tracker = max(0.0, cash_raw - unsettled)
-
     if is_crypto:
         nmbp_raw = getattr(acct, 'non_marginable_buying_power', None)
         nmbp = float(nmbp_raw) if nmbp_raw is not None else cash_raw
@@ -6905,21 +6498,17 @@ def _compliance_buy_check(ticker, notional, in_rth):
             if avail_bp - reserve < notional:
                 return False, f"compliance_bp: القوة الشرائية=${avail_bp:.2f} (احتياطي=${reserve:.2f}) < المطلوب=${notional:.2f}"
     return True, "ok"
-
 def _order_status_str(order_obj):
     st = getattr(order_obj, 'status', '')
     return str(getattr(st, 'value', st) or '').lower()
-
 def _sell_market_confirmed(ticker, qty, price, reason=""):
     est_price = float(price or 0)
     req_qty = round(float(qty or 0), 8)
     if req_qty < 0.000001:
         return True, 0.0, est_price
-
     if not _is_crypto(ticker) and not _is_regular_market_open():
         print(f"   ⏳ تأجيل البيع {ticker} ({reason})  خارج وقت السوق الرسمي (9:3015:59 ET)")
         return False, 0.0, est_price
-
     try:
         _cancel_conflicting_open_orders(ticker, OrderSide.SELL)
         order = trading.submit_order(MarketOrderRequest(
@@ -6931,7 +6520,6 @@ def _sell_market_confirmed(ticker, qty, price, reason=""):
         print(f"❌ Sell {ticker}: {e}")
         _notify_urgent(f"فشل إرسال أمر بيع {ticker} ({reason}): {e}")
         return False, 0.0, est_price
-
     filled_qty, filled_price = 0.0, est_price
     for _ in range(20):
         try:
@@ -6942,7 +6530,7 @@ def _sell_market_confirmed(ticker, qty, price, reason=""):
                 filled_price = float(o.filled_avg_price) if o.filled_avg_price else est_price
                 _invalidate_account_cache()
                 _record_unsettled_sale(ticker, filled_qty, filled_price)
-                print(f"💸 SELL CONFIRMED {ticker} qty={filled_qty:.8f} @ {filled_price:.4f} | {reason}")
+                print(f" SELL CONFIRMED {ticker} qty={filled_qty:.8f} @ {filled_price:.4f} | {reason}")
                 return True, filled_qty, filled_price
             if st in ('canceled', 'rejected', 'expired'):
                 fq = float(o.filled_qty or 0)
@@ -6950,14 +6538,13 @@ def _sell_market_confirmed(ticker, qty, price, reason=""):
                 if fq > 0.00000001:
                     fp = float(o.filled_avg_price) if o.filled_avg_price else est_price
                     _record_unsettled_sale(ticker, fq, fp)
-                    print(f"💸 SELL PARTIAL {ticker} qty={fq:.8f} @ {fp:.4f} | status={st} | {reason}")
+                    print(f" SELL PARTIAL {ticker} qty={fq:.8f} @ {fp:.4f} | status={st} | {reason}")
                     return True, fq, fp
                 _notify_urgent(f"رُفض/أُلغي أمر بيع {ticker} ({reason})  الحالة: {st}")
                 return False, 0.0, est_price
         except Exception:
             pass
         time.sleep(0.5)
-
     try: trading.cancel_order_by_id(order.id)
     except Exception: pass
     time.sleep(1.0)
@@ -6968,18 +6555,16 @@ def _sell_market_confirmed(ticker, qty, price, reason=""):
             fp = float(o.filled_avg_price) if o.filled_avg_price else est_price
             _invalidate_account_cache()
             _record_unsettled_sale(ticker, fq, fp)
-            print(f"💸 SELL CONFIRMED AFTER CANCEL {ticker} qty={fq:.8f} @ {fp:.4f} | {reason}")
+            print(f" SELL CONFIRMED AFTER CANCEL {ticker} qty={fq:.8f} @ {fp:.4f} | {reason}")
             return True, fq, fp
     except Exception:
         pass
     _invalidate_account_cache()
     print(f"   ⏳ Sell {ticker}: لم يكتمل الامتلاء (تبقى الصفقة مفتوحة للمحاولة القادمة)")
     return False, 0.0, est_price
-
 def _sell_market(ticker, qty, price, reason=""):
     ok, _, _ = _sell_market_confirmed(ticker, qty, price, reason=reason)
     return ok
-
 def _apply_full_exit_result(ticker, t, fq, fp, reason_txt, mark_safety=False):
     rem = max(0.0, round(float(t.get('qty_remaining') or 0) - float(fq or 0), 8))
     is_full = (rem <= 0.00000001)
@@ -6993,7 +6578,6 @@ def _apply_full_exit_result(ticker, t, fq, fp, reason_txt, mark_safety=False):
     _notify_exit(ticker, t, f"{reason_txt} (تنفيذ جزئي)", fp, fq, False)
     _save_trade_state(ticker)
     return False
-
 def _do_catastrophic_exit(ticker, t, price):
     _cancel_tp_if_any(t)
     qty = round(t['qty_remaining'], 8)
@@ -7003,8 +6587,7 @@ def _do_catastrophic_exit(ticker, t, price):
         return True
     ok, fq, fp = _sell_market_confirmed(ticker, qty, price, "CATASTROPHIC")
     if not ok or fq <= 0: return False
-    return _apply_full_exit_result(ticker, t, fq, fp, "🛑 HARD STOP", mark_safety=True)
-
+    return _apply_full_exit_result(ticker, t, fq, fp, " HARD STOP", mark_safety=True)
 def _do_breakeven_exit(ticker, t, price):
     _cancel_tp_if_any(t)
     qty = round(t['qty_remaining'], 8)
@@ -7014,7 +6597,6 @@ def _do_breakeven_exit(ticker, t, price):
     ok, fq, fp = _sell_market_confirmed(ticker, qty, price, "BREAK-EVEN")
     if not ok or fq <= 0: return False
     return _apply_full_exit_result(ticker, t, fq, fp, "⚖️ BREAK-EVEN")
-
 def _do_trailing_exit(ticker, t, price):
     _cancel_tp_if_any(t)
     qty = round(t['qty_remaining'], 8)
@@ -7023,8 +6605,7 @@ def _do_trailing_exit(ticker, t, price):
         return True
     ok, fq, fp = _sell_market_confirmed(ticker, qty, price, "TRAILING")
     if not ok or fq <= 0: return False
-    return _apply_full_exit_result(ticker, t, fq, fp, "📉 TRAILING")
-
+    return _apply_full_exit_result(ticker, t, fq, fp, " TRAILING")
 def _do_rule2_exit(ticker, t, price, trigger_txt="RULE2"):
     if t['qty_remaining'] < 2: return False
     _cancel_tp_if_any(t)
@@ -7050,7 +6631,6 @@ def _do_rule2_exit(ticker, t, price, trigger_txt="RULE2"):
     else:
         _save_trade_state(ticker)
     return True
-
 def _do_safety_exit(ticker, t, price):
     _cancel_tp_if_any(t)
     qty = round(t['qty_remaining'], 8)
@@ -7061,7 +6641,6 @@ def _do_safety_exit(ticker, t, price):
     ok, fq, fp = _sell_market_confirmed(ticker, qty, price, "SAFETY")
     if not ok or fq <= 0: return False
     return _apply_full_exit_result(ticker, t, fq, fp, "⚠️ SAFETY", mark_safety=True)
-
 def _do_news_exit(ticker, t, price, reason):
     _cancel_tp_if_any(t)
     qty = round(t['qty_remaining'], 8)
@@ -7070,19 +6649,16 @@ def _do_news_exit(ticker, t, price, reason):
         return True
     ok, fq, fp = _sell_market_confirmed(ticker, qty, price, "NEWS")
     if not ok or fq <= 0: return False
-    return _apply_full_exit_result(ticker, t, fq, fp, f"📰 NEWS: {safe_truncate(reason, 120)}")
-
+    return _apply_full_exit_result(ticker, t, fq, fp, f" NEWS: {safe_truncate(reason, 120)}")
 def _profit_mode_levels(mode_key, entry, atr, ai_first_target=None):
     cfg = PROFIT_MODES.get(mode_key) or PROFIT_MODES['BALANCED']
     atr_pct = (float(atr) / float(entry) * 100.0) if (entry and entry > 0 and atr and atr > 0) else 0.0
     cap_pct = None
     if cfg.get('s3_hard_cap_pct') is not None:
         cap_pct = max(cfg['s3_hard_cap_pct'], cfg.get('s3_hard_cap_atr', 0.0) * atr_pct)
-
     s1_pct = max(cfg['s1_min_pct'], cfg['s1_atr_mult'] * atr_pct)
     s2_pct = max(cfg['s2_min_pct'], cfg['s2_atr_mult'] * atr_pct)
     s1_floor_pct = max(cfg['s1_floor_min'], cfg['s1_floor_atr'] * atr_pct)
-
     # معايرة أول هدف (S1) باستخدام الهدف الفني المقترح من الذكاء الاصطناعي ضمن حدود الأمان الصارمة
     if ai_first_target is not None and entry and entry > 0:
         try:
@@ -7095,7 +6671,6 @@ def _profit_mode_levels(mode_key, entry, atr, ai_first_target=None):
                 s1_floor_pct = min(s1_floor_pct, max(1.0, s1_pct - 1.5))
         except Exception:
             pass
-
     return {
         'mode': mode_key if mode_key in PROFIT_MODES else 'BALANCED',
         'label': cfg['label'],
@@ -7110,7 +6685,6 @@ def _profit_mode_levels(mode_key, entry, atr, ai_first_target=None):
         'trail_atr': cfg['s3_trail_atr'],
         's3_cap_pct': cap_pct,
     }
-
 def _format_profit_levels(mode_key, entry, atr, ai_first_target=None):
     lv = _profit_mode_levels(mode_key, entry, atr, ai_first_target=ai_first_target)
     s1p = int(round(lv['s1_sell_frac'] * 100))
@@ -7120,7 +6694,6 @@ def _format_profit_levels(mode_key, entry, atr, ai_first_target=None):
               else f"S3 تريلينج {lv['trail_atr']}ATR")
     return (f"تفعيل +{lv['act_pct']:.1f}% | S1 +{lv['s1_pct']:.1f}% ({s1p}%) | "
             f"S2 +{lv['s2_pct']:.1f}% ({s2p}%) | {s3_txt} ({s3p}%)")
-
 def _do_profit_lock_exit(ticker, t, price, reason=None):
     _cancel_tp_if_any(t)
     qty = round(t['qty_remaining'], 8)
@@ -7132,10 +6705,8 @@ def _do_profit_lock_exit(ticker, t, price, reason=None):
     if not ok or fq <= 0: return False
     msg = reason or f"PROFIT LOCK [{mode_key}|S{t.get('profit_lock_stage', 0)}] القمة +{t.get('profit_lock_peak_pct', 0):.2f}%"
     return _apply_full_exit_result(ticker, t, fq, fp, msg)
-
 # ── v019.27+gate: بوابة البيع الجزئي (فحص حد المنصة + fractionable قبل التنفيذ) ──
 _asset_frac_cache = {}
-
 def _is_fractionable(ticker):
     """يسأل المنصة (Alpaca) هل السهم يقبل الكسور. النتيجة تتخزن لكل سهم."""
     if _is_crypto(ticker):
@@ -7150,8 +6721,6 @@ def _is_fractionable(ticker):
     except Exception:
         # لو فشل الاستعلام: نرجع للإعداد العام ومانخزنش النتيجة
         return bool(USE_FRACTIONAL)
-
-
 def _partial_sell_gate(ticker, rem_qty, planned_qty, price):
     """
     يقرر قبل التنفيذ. يرجّع (action, sell_qty, reason):
@@ -7161,21 +6730,17 @@ def _partial_sell_gate(ticker, rem_qty, planned_qty, price):
     """
     if price <= 0 or rem_qty <= 0:
         return "SELL", planned_qty, "بدون سعر صالح  بدون تغيير"
-
     min_usd  = PARTIAL_SELL_MIN_USD * PARTIAL_SELL_BUFFER
     rem_val  = rem_qty * price
     left_qty = round(rem_qty - planned_qty, 8)
     left_val = left_qty * price
-
     # بيع كل الكمية أصلاً، أو الباقي غبار (نفس قاعدة الكود القديم)
     if left_qty <= 0.00000001 or left_val < PROFIT_MIN_REMAINING_USD:
         return "FULL", rem_qty, f"الباقي بعد البيع ${max(left_val, 0):.2f} غبار → بيع الكل (قيمة الصفقة ${rem_val:.2f})"
-
     def _fallback(why):
         if str(PARTIAL_GATE_FALLBACK).upper() == "SELL_ALL":
             return "FULL", rem_qty, why + " → بيع الكل"
         return "HOLD", 0.0, why + " → احتفاظ والأرضية تحمي"
-
     # --- سهم لا يقبل الكسور: أسهم صحيحة فقط ---
     if not _is_fractionable(ticker):
         whole = math.floor(planned_qty + 1e-9)
@@ -7183,13 +6748,11 @@ def _partial_sell_gate(ticker, rem_qty, planned_qty, price):
         if rem_qty - whole < 1.0 - 1e-9:
             return _fallback(f"السهم لا يقبل الكسور وكميتك {rem_qty:.4f} لا تكفي لجزئي بأسهم صحيحة")
         return "SELL", float(whole), f"السهم لا يقبل الكسور → بيع {whole} سهم صحيح"
-
     # --- سهم يقبل الكسور: الجزء والباقي كلاهما ≥ الحد الأدنى ---
     lo = min_usd
     hi = rem_val - min_usd
     if hi < lo:
         return _fallback(f"قيمة الصفقة ${rem_val:.2f} < ${2 * min_usd:.2f} (لا تسمح بجزء ≥ ${min_usd:.2f} وباقي ≥ ${min_usd:.2f})")
-
     part_val = planned_qty * price
     use_val = min(max(part_val, lo), hi)
     if abs(use_val - part_val) < 1e-9:
@@ -7197,16 +6760,12 @@ def _partial_sell_gate(ticker, rem_qty, planned_qty, price):
     new_qty = round(use_val / price, 8)
     return "SELL", new_qty, (f"الجزء المخطط ${part_val:.2f} خارج الحدود [${lo:.2f}  ${hi:.2f}] "
                              f"→ تعديل إلى ${use_val:.2f} (الباقي ${rem_val - use_val:.2f})")
-
-
 def _gate_log(ticker, t, label, action, why):
     """سجل في اللوج (print) فقط  مش في التليجرام. يتكرر فقط لما القرار يتغير."""
     key = (label, action)
     if action == "SELL" or t.get('_gate_last') != key:
         t['_gate_last'] = key
-        print(f"🛡️ بوابة الجزئي {ticker} | {label} | {action} | {why}")
-
-
+        print(f"️ بوابة الجزئي {ticker} | {label} | {action} | {why}")
 def _do_profit_lock_partial_sell(ticker, t, price, frac_of_orig, label, mark_s1=False, mark_s2=False):
     _cancel_tp_if_any(t)
     rem_qty = round(float(t.get('qty_remaining') or 0), 8)
@@ -7219,7 +6778,6 @@ def _do_profit_lock_partial_sell(ticker, t, price, frac_of_orig, label, mark_s1=
     sell_qty = min(rem_qty, round(orig_qty * float(frac_of_orig), 8))
     if sell_qty < 0.00000001:
         return False
-
     # ── البوابة الجديدة ──
     action, sell_qty, why = _partial_sell_gate(ticker, rem_qty, sell_qty, price)
     _gate_log(ticker, t, label, action, why)
@@ -7227,7 +6785,6 @@ def _do_profit_lock_partial_sell(ticker, t, price, frac_of_orig, label, mark_s1=
         return False          # لا بيع الآن؛ المرحلة ما اتعلّمتش مباعة، فتتعاد لما القيمة تسمح
     if action == "FULL":
         sell_qty = rem_qty
-
     ok, fq, fp = _sell_market_confirmed(ticker, sell_qty, price, label)
     if not ok or fq <= 0:
         return False
@@ -7245,7 +6802,6 @@ def _do_profit_lock_partial_sell(ticker, t, price, frac_of_orig, label, mark_s1=
         return True
     _save_trade_state(ticker)
     return False
-
 def _process_profit_lock(ticker, t, price, preclose_guard=False):
     if not PROFIT_LOCK_ENABLED: return
     entry = float(t.get('entry') or 0)
@@ -7261,16 +6817,13 @@ def _process_profit_lock(ticker, t, price, preclose_guard=False):
     lv = _profit_mode_levels(mode_key, entry, atr, ai_first_target=t.get('ai_first_target'))
     if not t.get('profit_lock_active') and profit_pct < lv['act_pct']:
         return
-
     candidate_stop = entry * (1.0 + lv['act_floor_pct'] / 100.0)
     new_stage = max(int(t.get('profit_lock_stage') or 0), 1)
-
     guard_ok = (preclose_guard and mode_key in ('BALANCED', 'DEFENSIVE'))
     s1_hit = (profit_pct >= lv['s1_pct']) or (guard_ok and profit_pct >= lv['s1_pct'] * 0.90)
     s2_hit = (profit_pct >= lv['s2_pct']) or (guard_ok and profit_pct >= lv['s2_pct'] * 0.90)
     need_s1 = (not t.get('profit_stage1_sold')) and s1_hit
     need_s2 = (not t.get('profit_stage2_sold')) and s2_hit
-
     if t.get('profit_stage1_sold') or s1_hit:
         candidate_stop = max(candidate_stop, entry * (1.0 + lv['s1_floor_pct'] / 100.0))
         new_stage = max(new_stage, 2)
@@ -7283,7 +6836,6 @@ def _process_profit_lock(ticker, t, price, preclose_guard=False):
         else:
             trail_p = peak_p * (1.0 - max(1.0, lv['s2_floor_pct'] * 0.35) / 100.0)
         candidate_stop = max(candidate_stop, trail_p)
-
     old_stop = float(t.get('profit_lock_stop') or 0)
     if not t.get('profit_lock_active'):
         _cancel_tp_if_any(t)
@@ -7292,7 +6844,6 @@ def _process_profit_lock(ticker, t, price, preclose_guard=False):
         t['profit_lock_stage'] = new_stage
         t['profit_lock_active'] = True
         _save_trade_state(ticker)
-
     if need_s1 and need_s2:
         frac = lv['s1_sell_frac'] + lv['s2_sell_frac']
         lbl = f"PROFIT LOCK S1+S2 ({int(round(frac * 100))}%) [{mode_key}]"
@@ -7308,10 +6859,8 @@ def _process_profit_lock(ticker, t, price, preclose_guard=False):
         lbl = f"PROFIT LOCK S2 ({int(round(frac * 100))}%) [{mode_key}]" + (" (PreClose)" if (guard_ok and profit_pct < lv['s2_pct']) else "")
         if _do_profit_lock_partial_sell(ticker, t, price, frac, lbl, mark_s1=False, mark_s2=True):
             return
-
     if ticker in open_trades and t.get('profit_stage2_sold') and lv['s3_cap_pct'] is not None and profit_pct >= lv['s3_cap_pct']:
         _do_profit_lock_exit(ticker, t, price, reason=f"PROFIT LOCK S3 TARGET [{mode_key}] +{profit_pct:.2f}%")
-
 def _ind_flipped_bearish(ticker, close_px):
     ind = indicators.get(ticker)
     if ind is None:
@@ -7335,7 +6884,6 @@ def _ind_flipped_bearish(ticker, close_px):
         return False
     except Exception:
         return False
-
 def _do_trend_flip_exit(ticker, t, price):
     _cancel_tp_if_any(t)
     qty = round(t['qty_remaining'], 8)
@@ -7346,7 +6894,6 @@ def _do_trend_flip_exit(ticker, t, price):
     if not ok or fq <= 0:
         return False
     return _apply_full_exit_result(ticker, t, fq, fp, "SAFETY (Trend Flip)", mark_safety=True)
-
 def _reset_stage1_profit_lock_on_below_entry(ticker, t, price):
     entry = float(t.get('entry') or 0)
     if (PROFIT_LOCK_ENABLED and entry > 0 and 0 < price < entry
@@ -7360,7 +6907,6 @@ def _reset_stage1_profit_lock_on_below_entry(ticker, t, price):
         _save_trade_state(ticker)
         return True
     return False
-
 @_with_trade_lock(timeout=60)
 def _bar_close_exit_check(ticker, t, prev_close):
     atr = t.get('atr') or 0
@@ -7402,7 +6948,6 @@ def _bar_close_exit_check(ticker, t, prev_close):
             safe = entry - SAFETY_ATR_MULT * atr
             if prev_close < safe: return _do_safety_exit(ticker, t, prev_close)
     return False
-
 def _tick_exit_check(ticker, t, price, preclose_guard=False):
     _e0 = t.get('entry', 0) or 0
     if _e0 > 0 and price > 0 and price <= round(_e0 * (1 - HARD_STOP_PCT), 4):
@@ -7445,7 +6990,6 @@ def _tick_exit_check(ticker, t, price, preclose_guard=False):
             safe = entry - SAFETY_ATR_MULT * atr
             if price < safe - buf: return _do_safety_exit(ticker, t, price)
     return False
-
 def _check_tp_software(ticker, t, price):
     if PROFIT_LOCK_ENABLED or t.get('profit_lock_active') or t.get('tp_order_id') or price < t['tp']:
         return False
@@ -7471,7 +7015,6 @@ def _check_tp_software(ticker, t, price):
         t['trailing_stop'] = round(fp - TRAILING_ATR_MULT * atr, 4) if atr > 0 else round(fp * 0.98, 4)
         _save_trade_state(ticker)
         return False
-
 def _check_tp_fill(ticker, t, price):
     if PROFIT_LOCK_ENABLED or t.get('profit_lock_active') or price < t['tp']: return False
     if time.time() - t.get('_last_tp_check', 0) < 5: return False
@@ -7518,10 +7061,8 @@ def _check_tp_fill(ticker, t, price):
     except Exception:
         pass
     return False
-
 _bundle_cache = {}
 _news_exit_cooldown = {}
-
 def _get_bundle_cached(ticker, max_items=8, ttl=300):
     now = time.time()
     c = _bundle_cache.get(ticker)
@@ -7532,7 +7073,6 @@ def _get_bundle_cached(ticker, max_items=8, ttl=300):
         return bundle
     except Exception:
         return c['bundle'] if c else None
-
 @_with_trade_lock()
 def _check_news_exit(ticker, t):
     if t.get('qty_remaining', 0) <= 0 or t.get('bars_held', 0) < GRACE_PERIOD_BARS:
@@ -7560,7 +7100,6 @@ def _check_news_exit(ticker, t):
         if ci and t.get('qty_remaining', 0) >= 2:
             return _do_rule2_exit(ticker, t, price, f"CYCLICAL  {safe_truncate(ci[0]['title'], 60)}")
     return False
-
 def start_news_exit_monitor(interval_sec=120):
     def loop():
         while True:
@@ -7572,13 +7111,11 @@ def start_news_exit_monitor(interval_sec=120):
                 except Exception as e:
                     print(f"   ⚠️ news-exit {ticker}: {e}")
     threading.Thread(target=loop, daemon=True).start()
-
 # ==============================================================================
 # PART 9 / 12: HISTORICAL BARS, LIVE PRICE & SPREAD GUARDS (الأسعار وفحص السبريد)
 # ==============================================================================
 _alpaca_sip_blocked_until = 0.0
 _fetch_info = {}
-
 def _get_latest_price(sym):
     global _stock_hist_client, _crypto_hist_client
     try:
@@ -7595,7 +7132,6 @@ def _get_latest_price(sym):
     except Exception:
         pass
     return None
-
 def _last_regular_session_date(now_et=None):
     now_et = now_et or datetime.now(ET)
     d = now_et.date()
@@ -7607,7 +7143,6 @@ def _last_regular_session_date(now_et=None):
             return d
         d -= timedelta(days=1)
     return d
-
 def _check_sip_spread(sym, max_pct=None, today_only=False):
     """فحص السبريد الحقيقي للسوق كله (SIP متأخر 16 دقيقة مجاناً)  في S2 وعند الدخول."""
     if not SPREAD_FILTER_ENABLED or _is_crypto(sym):
@@ -7617,7 +7152,6 @@ def _check_sip_spread(sym, max_pct=None, today_only=False):
     try:
         if _stock_hist_client is None:
             _stock_hist_client = StockHistoricalDataClient(ALPACA_KEY, ALPACA_SECRET)
-
         now_et = datetime.now(ET)
         if _is_regular_market_open(now_et):
             mins_since_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
@@ -7637,7 +7171,6 @@ def _check_sip_spread(sym, max_pct=None, today_only=False):
             sess_d = _last_regular_session_date(now_et)
             end_et = datetime(sess_d.year, sess_d.month, sess_d.day, 15, 58, tzinfo=ET)
             start_et = datetime(sess_d.year, sess_d.month, sess_d.day, 15, 48, tzinfo=ET)
-
         req = StockQuotesRequest(
             symbol_or_symbols=[sym],
             start=start_et.astimezone(timezone.utc),
@@ -7646,7 +7179,6 @@ def _check_sip_spread(sym, max_pct=None, today_only=False):
             limit=100
         )
         resp = _stock_hist_client.get_stock_quotes(req)
-
         spreads = []
         quotes_list = None
         try:
@@ -7654,7 +7186,6 @@ def _check_sip_spread(sym, max_pct=None, today_only=False):
                 quotes_list = resp.data.get(sym)
         except Exception:
             quotes_list = None
-
         if quotes_list:
             for q in quotes_list:
                 bp = float(getattr(q, 'bid_price', 0) or 0)
@@ -7677,10 +7208,8 @@ def _check_sip_spread(sym, max_pct=None, today_only=False):
                                 spreads.append(((ap - bp) / mid) * 100.0)
                 except Exception:
                     pass
-
         if not spreads:
             return True, None, "no_valid_sip_quotes"
-
         spreads.sort()
         med_spread = spreads[len(spreads) // 2]
         if med_spread > limit_pct:
@@ -7688,7 +7217,6 @@ def _check_sip_spread(sym, max_pct=None, today_only=False):
         return True, round(med_spread, 4), f"ok:{med_spread:.3f}%"
     except Exception as e:
         return True, None, f"spread_skip:{str(e)[:60]}"
-
 def _get_latest_quote_spread(sym, feed, max_age_sec=ENTRY_SPREAD_QUOTE_MAX_AGE_S):
     """جلب أحدث عرض Bid/Ask لحظي وحساب نسبة السبريد %."""
     global _stock_hist_client, _alpaca_sip_blocked_until
@@ -7728,7 +7256,6 @@ def _get_latest_quote_spread(sym, feed, max_age_sec=ENTRY_SPREAD_QUOTE_MAX_AGE_S
             _alpaca_sip_blocked_until = time.time() + 3600
             return None, None, "sip_blocked"
         return None, None, f"quote_err:{str(e)[:50]}"
-
 def _check_pre_entry_spread(sym, ref_price=None):
     """فحص السبريد اللحظي قبل الشراء مباشرة:
     1) إن كان Live SIP متاحاً: يفحصه مباشرة مقابل ENTRY_SPREAD_MAX_PCT.
@@ -7737,7 +7264,6 @@ def _check_pre_entry_spread(sym, ref_price=None):
     """
     if not ENTRY_SPREAD_GUARD_ENABLED or _is_crypto(sym):
         return 'GO', None, "disabled"
-
     # 1) فحص Live SIP إن كان الحساب مدفوعاً
     if time.time() >= _alpaca_sip_blocked_until:
         sip_sp, _, sip_why = _get_latest_quote_spread(sym, DataFeed.SIP)
@@ -7745,20 +7271,17 @@ def _check_pre_entry_spread(sym, ref_price=None):
             if sip_sp > ENTRY_SPREAD_MAX_PCT:
                 return 'WAIT', sip_sp, f"spread_high_live_sip({sip_sp:.3f}%>{ENTRY_SPREAD_MAX_PCT}%)"
             return 'GO', sip_sp, f"live_sip_ok({sip_sp:.3f}%)"
-
     # 2) فحص IEX اللحظي المجاني
     iex_sp, iex_mid, iex_why = _get_latest_quote_spread(sym, DataFeed.IEX)
     mid_dev_pct = None
     if iex_mid and ref_price and float(ref_price) > 0:
         mid_dev_pct = abs(iex_mid - float(ref_price)) / float(ref_price) * 100.0
     iex_centered = (mid_dev_pct is None) or (mid_dev_pct <= 0.50)
-
     if iex_sp is not None and iex_centered:
         if iex_sp <= ENTRY_SPREAD_MAX_PCT:
             return 'GO', iex_sp, f"iex_ok({iex_sp:.3f}%)"
         if iex_sp > ENTRY_SPREAD_HARD_MAX_PCT:
             return 'WAIT', iex_sp, f"spread_high_iex({iex_sp:.3f}%>{ENTRY_SPREAD_HARD_MAX_PCT}%)"
-
     # 3) بعد مرور 18 دقيقة من الافتتاح: فحص SIP المتأخر لليوم نفسه
     now_et = datetime.now(ET)
     if _is_regular_market_open(now_et):
@@ -7769,9 +7292,7 @@ def _check_pre_entry_spread(sym, ref_price=None):
                 return 'WAIT', sp_pct, f"spread_high_sip_delayed({sp_pct:.3f}%>{ENTRY_SPREAD_MAX_PCT}%)"
             if sp_pct is not None:
                 return 'GO', sp_pct, f"sip_delayed_ok({sp_pct:.3f}%)"
-
     return 'GO', iex_sp, f"entry_spread_ok({iex_why})"
-
 def _fetch_yfinance_bars(sym, n_bars=None):
     try:
         target = int(n_bars) if n_bars else WARMUP_BARS
@@ -7794,7 +7315,6 @@ def _fetch_yfinance_bars(sym, n_bars=None):
         return df.dropna(subset=['open', 'high', 'low', 'close'])
     except Exception:
         return None
-
 def _rescue_with_yfinance(sym, is_crypto, alpaca_reason):
     try: yf_df = _fetch_yfinance_bars(sym, WARMUP_BARS)
     except Exception as e: return None, f"{alpaca_reason}|yf_exc:{str(e)[:60]}", "none"
@@ -7816,10 +7336,8 @@ def _rescue_with_yfinance(sym, is_crypto, alpaca_reason):
         return None, f"{alpaca_reason}|yf_bars:{n}<{SCANNER_MIN_BARS}", "none"
     print(f"    rescue {sym}: Alpaca={alpaca_reason} ➜ yfinance(fresh, {n} bars)")
     return df_f, "ok", "yfinance_5y"
-
 def _expected_bar_date(is_crypto):
     return last_completed_crypto_date() if is_crypto else last_completed_trading_date()
-
 def _fetch_fresh_bars_for_symbol(sym, is_crypto, cached_df=None):
     global _alpaca_sip_blocked_until
     if cached_df is not None and not getattr(cached_df, 'empty', True):
@@ -7865,7 +7383,6 @@ def _fetch_fresh_bars_for_symbol(sym, is_crypto, cached_df=None):
         if not is_crypto and ("subscription" in msg.lower() or "403" in msg or "permit" in msg.lower() or "forbidden" in msg.lower()):
             _alpaca_sip_blocked_until = time.time() + 3600
         return _rescue_with_yfinance(sym, is_crypto, f"alpaca_exc:{msg[:80]}")
-
     if bars is None or bars.empty: return _rescue_with_yfinance(sym, is_crypto, "alpaca_empty")
     try: sib = set(bars.index.get_level_values(0))
     except Exception: sib = set()
@@ -7889,7 +7406,6 @@ def _fetch_fresh_bars_for_symbol(sym, is_crypto, cached_df=None):
     if df_f is None or n < SCANNER_MIN_BARS:
         return _rescue_with_yfinance(sym, is_crypto, f"bars_count:{n}<{SCANNER_MIN_BARS}")
     return df_f, "ok", feed_used
-
 # ==============================================================================
 # PART 10 / 12: WATCHLIST, ROUND-ROBIN SECTORS, EXECUTION & MONITOR
 # ==============================================================================
@@ -7927,7 +7443,6 @@ def _register_bounce_watch(sym, superatr, signal_close, signal_atr, signal_tp_pr
     prev_txt = f"prev_bar(close={prev_bar['c']:.4f})" if prev_bar else "prev_bar(None)"
     print(f"   ⚡ confluence_watch +{sym} | close={signal_close:.4f} | ATR={signal_atr:.4f} | "
           f"bar={signal_bar_date_str} | {prev_txt} | trend={superatr.algo_trend}")
-
 def _restore_bounce_from_details(sym, details, superatr):
     if sym in bounce_watchlist: return
     bounce_watchlist[sym] = {
@@ -7945,7 +7460,6 @@ def _restore_bounce_from_details(sym, details, superatr):
         'algo_trend_at_signal': getattr(superatr, 'algo_trend', 0),
         'signal_fired': details.get('signal_fired', False),
     }
-
 def _build_origin(sym, via, keep_existing=False):
     with _state_lock:
         prev = _daily_state['lineage'].get(sym)
@@ -7961,7 +7475,6 @@ def _build_origin(sym, via, keep_existing=False):
         }
         _daily_state['lineage'][sym] = dict(origin)
     return origin
-
 def _lineage_ok(sym):
     if not ENTRY_REQUIRE_LINEAGE: return True, "disabled"
     try: _dyn_syms = set(_load_tradable_assets()[0]) if DYNAMIC_UNIVERSE_ENABLED else set()
@@ -7975,14 +7488,12 @@ def _lineage_ok(sym):
     if not s2_ok: return False, "not_passed_stage2"
     if not lin: _build_origin(sym, 'legacy_state')
     return True, "ok"
-
 def _parse_date(v):
     try:
         if hasattr(v, 'year') and not hasattr(v, 'hour'): return v
         return pd.to_datetime(str(v)).date()
     except Exception:
         return None
-
 def _rearm_pending(sym):
     w = watchlist.get(sym)
     bw = bounce_watchlist.get(sym)
@@ -8001,7 +7512,6 @@ def _rearm_pending(sym):
     with _state_lock:
         if sym in _daily_state['stage3_bounce_details']:
             _daily_state['stage3_bounce_details'][sym]['signal_fired'] = False
-
 def _ensure_indicator_synced(sym, w):
     is_crypto = w['is_crypto']
     exp = str(_expected_bar_date(is_crypto))
@@ -8042,9 +7552,8 @@ def _ensure_indicator_synced(sym, w):
                  _parse_date(new.confluence_entry_bar_date) == _parse_date(bw.get('signal_bar_date')))
         if still: bw['superatr'] = new
         else: _consume_bounce(sym, "إعادة المزامنة: إشارة الدمج لم تعد على آخر شمعة مكتملة")
-    print(f"   🔄 sync-indicator {sym}: أُعيد بناء المؤشر حتى {exp} ({pstate}) | rank={w['rank_score']:.1f}")
+    print(f"    sync-indicator {sym}: أُعيد بناء المؤشر حتى {exp} ({pstate}) | rank={w['rank_score']:.1f}")
     return True
-
 def _verify_prev_bar_signal(sym):
     bw = bounce_watchlist.get(sym)
     if not bw: return False, "no_confluence_entry"
@@ -8083,7 +7592,6 @@ def _verify_prev_bar_signal(sym):
     bw['preverified_bar'] = str(expected_prev)
     bw['preverified_ts'] = time.time()
     return True, "ok"
-
 def _final_pre_entry_check(sym):
     pf = pre_trade_filter(sym)
     if pf['decision'] == 'VETO':
@@ -8105,7 +7613,6 @@ def _final_pre_entry_check(sym):
     if fv['decision'] == 'VETO':
         return False, f"fundamental: {', '.join(fv['reasons'])}", None
     return True, "ok", {'pf': pf, 'fv': fv, 'news_code': code, 'news_headline': headline, 'news_sev': sev}
-
 def _is_temporary_failure(msg):
     if not msg: return False
     m = str(msg).lower()
@@ -8114,10 +7621,8 @@ def _is_temporary_failure(msg):
         "temporary", "try again", "network", "econnreset", "econnaborted",
     ]
     return any(k in m for k in temp_keywords)
-
 _vix_cache = {'ts': 0, 'value': None}
 _vix_lock = threading.Lock()
-
 def current_vix():
     now = time.time()
     with _vix_lock:
@@ -8134,7 +7639,6 @@ def current_vix():
     except Exception:
         pass
     return None
-
 def calculate_mfi(df, period=14):
     try:
         if df is None or len(df) < period + 1: return None
@@ -8151,7 +7655,6 @@ def calculate_mfi(df, period=14):
         return float(100.0 - (100.0 / (1.0 + mr)))
     except Exception:
         return None
-
 def sector_momentum(sym, lookback_days=5):
     try:
         etf = SECTOR_ETF_MAP.get(sym)
@@ -8166,13 +7669,11 @@ def sector_momentum(sym, lookback_days=5):
         return (p1 / p0 - 1.0) * 100.0
     except Exception:
         return None
-
 # ─── محرك الترتيب الذكي لأولوية الدخول (بيانات السوق والفوليوم الحقيقية فقط) ───
 _qqq_rs_cache = {'ts': 0.0, 'ret5': 0.0, 'ret20': 0.0}
 _qqq_rs_lock = threading.Lock()
 _sec_ret5_cache = {}
 _sec_ret5_lock = threading.Lock()
-
 def _get_qqq_bench_returns():
     now = time.time()
     with _qqq_rs_lock:
@@ -8192,7 +7693,6 @@ def _get_qqq_bench_returns():
     with _qqq_rs_lock:
         _qqq_rs_cache.update(ts=now, ret5=r5, ret20=r20)
     return r5, r20
-
 def _get_sector_etf_ret5(sym):
     try:
         etf = _resolve_sector_etf(sym)
@@ -8214,12 +7714,10 @@ def _get_sector_etf_ret5(sym):
         return ret5
     except Exception:
         return None
-
 def _scale01(val, lo, hi):
     if hi <= lo:
         return 0.0
     return max(0.0, min(1.0, (float(val) - float(lo)) / (float(hi) - float(lo))))
-
 def _compute_smart_rank(sym, df, ind=None, metrics=None, spread_pct=None):
     """ترتيب كمي حقيقي (0-100): المشترون مقابل البائعين + تدفق السيولة + قابلية القفز 4-5%+ + القوة أمام السوق."""
     try:
@@ -8232,56 +7730,44 @@ def _compute_smart_rank(sym, df, ind=None, metrics=None, spread_pct=None):
         v = pd.to_numeric(d.get('volume', pd.Series([0.0] * len(d))), errors='coerce').fillna(0.0)
         if len(c) < 21:
             return {'score': 0.0, 'buyer_pct': 50.0, 'rvol': 1.0, 'atr_pct': 0.0, 'rs5': 0.0, 'cmf': 0.0, 'mfi': 50.0}
-
         last_h, last_l, last_c = float(h.iloc[-1]), float(l.iloc[-1]), float(c.iloc[-1])
         clv = ((last_c - last_l) / (last_h - last_l)) if (last_h > last_l) else 0.5
-
         hl_span = (h - l).replace(0, float('nan'))
         mfm = (((c - l) - (h - c)) / hl_span).fillna(0.0)
         vol_sum20 = float(v.iloc[-20:].sum())
         cmf20 = float((mfm.iloc[-20:] * v.iloc[-20:]).sum() / vol_sum20) if vol_sum20 > 0 else 0.0
-
         prev_c = c.shift(1)
         up_vol10 = float(v.iloc[-10:][c.iloc[-10:] > prev_c.iloc[-10:]].sum())
         dn_vol10 = float(v.iloc[-10:][c.iloc[-10:] < prev_c.iloc[-10:]].sum())
         buyer_pct = (up_vol10 / (up_vol10 + dn_vol10) * 100.0) if (up_vol10 + dn_vol10) > 0 else 50.0
-
         mfi14 = calculate_mfi(d, period=14)
         mfi14 = float(mfi14) if mfi14 is not None else 50.0
         mfi_pts = _scale01(mfi14, 45.0, 75.0) * 5.0 if mfi14 <= 82.0 else max(0.0, 5.0 - (mfi14 - 82.0) * 0.25)
-
         pts_buyers = (_scale01(clv, 0.35, 0.90) * 10.0) + (_scale01(cmf20, -0.10, 0.30) * 10.0) + (_scale01(buyer_pct, 45.0, 75.0) * 5.0) + mfi_pts
-
         avg_v20 = float(v.iloc[-21:-1].mean()) if len(v) >= 21 else float(v.mean())
         last_v = float(v.iloc[-1])
         rvol = (last_v / avg_v20) if avg_v20 > 0 else 1.0
         dvol = float((metrics or {}).get('dollar_volume') or (last_c * avg_v20))
         pts_rvol = _scale01(rvol, 0.9, 2.5) * 15.0
         pts_liq = _scale01(math.log10(max(dvol, 1.0)), 6.7, 8.5) * 10.0
-
         atr_pct = float((metrics or {}).get('atr_pct') or 0.0)
         if atr_pct <= 0 and ind and getattr(ind, 'atr_history', None) and last_c > 0:
             atr_pct = float(ind.atr_history[-1]) / last_c * 100.0
         pts_atr = _scale01(atr_pct, 1.3, 4.5) * 15.0
-
         sats_sc = float(getattr(ind, 'sats_last_score', 0.0) or 0.0)
         sats_tqi = float(getattr(ind, 'sats_last_tqi', 0.0) or 0.0)
         pts_sats = (_scale01(sats_sc, 35.0, 85.0) * 6.0) + (_scale01(sats_tqi, 0.35, 0.80) * 4.0)
-
         q5, q20 = _get_qqq_bench_returns()
         s5 = ((last_c / float(c.iloc[-6]) - 1.0) * 100.0) if (len(c) >= 6 and float(c.iloc[-6]) > 0) else 0.0
         s20 = ((last_c / float(c.iloc[-21]) - 1.0) * 100.0) if (len(c) >= 21 and float(c.iloc[-21]) > 0) else 0.0
         rs5 = s5 - q5
         rs20 = s20 - q20
         pts_rs = (_scale01(rs5, -1.0, 6.0) * 7.0) + (_scale01(rs20, -2.0, 12.0) * 6.0)
-
         sec_m = _get_sector_etf_ret5(sym)
         pts_sec = _scale01(sec_m, -2.0, 4.0) * 7.0 if sec_m is not None else 3.5
-
         overext_pen = max(0.0, (s5 - 12.0) * 1.5) if s5 > 12.0 else 0.0
         sp_val = spread_pct if spread_pct is not None else ((_bridge_diag.get('stage2') or {}).get('spreads') or {}).get(sym)
         spread_pen = (max(0.0, float(sp_val) - 0.05) * 40.0) if sp_val is not None else 0.0
-
         total = max(0.0, min(100.0, pts_buyers + pts_rvol + pts_liq + pts_atr + pts_sats + pts_rs + pts_sec - overext_pen - spread_pen))
         return {
             'score': round(total, 1),
@@ -8294,7 +7780,6 @@ def _compute_smart_rank(sym, df, ind=None, metrics=None, spread_pct=None):
         }
     except Exception:
         return {'score': 0.0, 'buyer_pct': 50.0, 'rvol': 1.0, 'atr_pct': 0.0, 'rs5': 0.0, 'cmf': 0.0, 'mfi': 50.0}
-
 def pre_trade_filter(sym):
     result = {'decision': 'PASS', 'reasons': []}
     is_crypto = _is_crypto(sym)
@@ -8325,14 +7810,12 @@ def pre_trade_filter(sym):
         if vix is not None and vix >= VIX_HIGH_THRESHOLD:
             result['reasons'].append(f"VIX={vix:.1f} مرتفع")
     return result
-
 # ─── محدد وضع الأرباح الثلاثي حسب مزاج السوق ───
 _benchmark_trend_cache = {}
 _benchmark_lock = threading.Lock()
 _sector_etf_cache = {}
 _sector_etf_lock = threading.Lock()
 _MODE_RANK = {'RUNNER': 3, 'BALANCED': 2, 'DEFENSIVE': 1}
-
 def _get_benchmark_trend(bench_sym):
     now = time.time()
     with _benchmark_lock:
@@ -8359,7 +7842,6 @@ def _get_benchmark_trend(bench_sym):
     with _benchmark_lock:
         _benchmark_trend_cache[bench_sym] = {'ts': now, 'trend': trend, 'prep': prep}
     return trend, prep
-
 def _resolve_sector_etf(sym):
     if sym in SECTOR_ETF_MAP:
         return SECTOR_ETF_MAP[sym]
@@ -8378,7 +7860,6 @@ def _resolve_sector_etf(sym):
     with _sector_etf_lock:
         _sector_etf_cache[sym] = etf
     return etf
-
 def _select_profit_mode(sym):
     is_c = _is_crypto(sym)
     vix = None if is_c else current_vix()
@@ -8388,14 +7869,12 @@ def _select_profit_mode(sym):
     pf = pre_trade_filter(sym)
     fv_reasons = " | ".join(fv.get('reasons') or [])
     near_earnings = ("أرباح خلال" in fv_reasons)
-
     if vix is not None and vix >= PROFIT_MODE_VIX_STRESS:
         return 'DEFENSIVE', f"VIX={vix:.1f}>={PROFIT_MODE_VIX_STRESS}"
     if bench_trend == -1:
         return 'DEFENSIVE', f"{bench_sym}_DOWN"
     if near_earnings:
         return 'DEFENSIVE', "EARNINGS<=3d"
-
     sec_etf = _resolve_sector_etf(sym)
     sec_trend = _get_benchmark_trend(sec_etf)[0] if (sec_etf and sec_etf != bench_sym) else 0
     if sec_trend == -1:
@@ -8406,11 +7885,9 @@ def _select_profit_mode(sym):
         return 'BALANCED', "FUND_CAUTION"
     if vix is not None and vix >= PROFIT_MODE_VIX_CALM:
         return 'BALANCED', f"VIX={vix:.1f}"
-
     if vix is not None:
         return 'RUNNER', f"VIX={vix:.1f}|{bench_sym}_OK"
     return 'RUNNER', f"{bench_sym}_OK"
-
 def _maybe_downgrade_profit_mode(sym, t):
     if not PROFIT_LOCK_ENABLED:
         return
@@ -8427,10 +7904,9 @@ def _maybe_downgrade_profit_mode(sym, t):
             t['profit_mode'] = new_mode
             t['profit_mode_reason'] = f"{cur_mode}->{new_mode}:{new_reason}"
             _save_trade_state(sym)
-            print(f"   🛡️ [ModeDowngrade] {sym}: {cur_mode} ➔ {new_mode} ({new_reason})")
+            print(f"   ️ [ModeDowngrade] {sym}: {cur_mode} ➔ {new_mode} ({new_reason})")
     except Exception:
         pass
-
 # ─── نظام توزيع القطاعات بالدور (Round-Robin: 1 لكل قطاع ثم يلف) ───
 def _open_sector_counts():
     counts = Counter()
@@ -8454,11 +7930,9 @@ def _correlation_block(sym):
             if tot >= gcap:
                 return f"correlation_cap({gname}={tot}>={gcap}: {'+'.join(secs)})"
     return None
-
 def _sector_round_robin_allow(sym, now_et=None):
     if not SECTOR_DIVERSIFICATION_ENABLED:
         return True, "disabled"
-
     sec_counts = _open_sector_counts()
     my_sec = _resolve_unified_sector(sym)
     my_cnt = sec_counts.get(my_sec, 0)
@@ -8471,11 +7945,9 @@ def _sector_round_robin_allow(sym, now_et=None):
         return False, _corr
     if my_cnt == 0:
         return True, f"ok_first_in_sector({my_sec})"
-
     with _state_lock:
         user_rej = set((_daily_state.get('user_rejected') or {}).keys())
         ai_plan = dict(_daily_state.get('ai_plan') or {})
-
     now_ts = time.time()
     other_ready_counts = []
     for other, w in list(watchlist.items()):
@@ -8499,14 +7971,11 @@ def _sector_round_robin_allow(sym, now_et=None):
             other_cnt = sec_counts.get(other_sec, 0)
             if other_cnt < my_cnt:
                 other_ready_counts.append((other_sec, other_cnt))
-
     if other_ready_counts:
         other_ready_counts.sort(key=lambda x: x[1])
         low_sec, low_cnt = other_ready_counts[0]
         return False, f"sector_rr_wait({my_sec}={my_cnt} > {low_sec}={low_cnt})"
-
     return True, f"sector_rr_round_ok({my_sec}={my_cnt})"
-
 def add_to_watchlist(sym, superatr, is_crypto, atr, via="S1➔S2➔S3", rank_info=None):
     if sym in watchlist: return
     now_ts = time.time()
@@ -8537,9 +8006,7 @@ def add_to_watchlist(sym, superatr, is_crypto, atr, via="S1➔S2➔S3", rank_inf
         })
     except Exception:
         pass
-
 _entry_lock = threading.Lock()
-
 def _attach_origin_to_trade(sym, info, signal_bar_date):
     try:
         with _state_lock:
@@ -8563,7 +8030,6 @@ def _attach_origin_to_trade(sym, info, signal_bar_date):
             conn.close()
     except Exception as e:
         print(f"   ⚠️ attach origin {sym}: {e}")
-
 def _lineage_line(o):
     if not o: return "بلا مسار موثّق"
     parts = [
@@ -8575,7 +8041,6 @@ def _lineage_line(o):
     if o.get('confirmed_bar'): parts.append(f"✔ تأكيد بعد إعادة الجلب ({o['confirmed_bar']})")
     if o.get('entered_at'): parts.append(f"دخول {_fmt_t(o['entered_at'], True)}")
     return " ➔ ".join(parts)
-
 def _entry_price_guard(sym, sa, price):
     if not ENTRY_PRICE_GUARD_ENABLED: return True, "disabled"
     bw = bounce_watchlist.get(sym) or {}
@@ -8590,7 +8055,6 @@ def _entry_price_guard(sym, sa, price):
     except Exception:
         return True, "skip"
     return True, "ok"
-
 def _fetch_today_open_once(sym, fallback_price):
     try:
         df = yf.Ticker(_yf_symbol(sym)).history(period="2d", interval="1d", auto_adjust=False)
@@ -8607,7 +8071,6 @@ def _fetch_today_open_once(sym, fallback_price):
     except Exception:
         pass
     return float(fallback_price)
-
 def _preopen_warmup_one(sym, w):
     today_s = datetime.now(ET).date().isoformat()
     if w.get('_preopen_done_for') == today_s:
@@ -8633,10 +8096,8 @@ def _preopen_warmup_one(sym, w):
         try: get_fundamental_verdict(sym)
         except Exception: pass
     w['_preopen_done_for'] = today_s
-
 def _dip_deadline_passed(now_et):
     return (now_et.hour, now_et.minute) >= (DIP_ENTRY_DEADLINE_HOUR, DIP_ENTRY_DEADLINE_MIN)
-
 def _dip_entry_gate(sym, w, sa, bw, price, now_et, sig_close):
     """فحص غير معطِّل (بدون while/sleep): يُستدعى في كل دورة مراقبة.
     WAIT = السعر لسه ما نزلش لنص الشمعة | GO = لمس السعر المطلوب → شراء فوراً | EXPIRED = عدّى 15:55 أو يوم جديد → إلغاء."""
@@ -8659,9 +8120,8 @@ def _dip_entry_gate(sym, w, sa, bw, price, now_et, sig_close):
         print(f"   ⏳ مراقبة {sym}: في انتظار النزول إلى {target:.4f} (نص شمعة) للدخول...")
     if price > target:
         return 'WAIT', f"dip_wait({price:.4f}>{target:.4f})"
-    print(f"   💥 السعر لمس {price:.4f} (نص شمعة ≤ {target:.4f}). جاري الشراء فوراً!")
+    print(f"    السعر لمس {price:.4f} (نص شمعة ≤ {target:.4f}). جاري الشراء فوراً!")
     return 'GO', f"dip_reached({price:.4f}<={target:.4f})"
-
 def _any_dip_waiting():
     """هل فيه سهم مستني النزلة دلوقتي؟ (لتسريع دورة المراقبة لكل ثانيتين)"""
     if not DIP_ENTRY_ENABLED:
@@ -8674,17 +8134,14 @@ def _any_dip_waiting():
     except Exception:
         pass
     return False
-
 def _smooth_entry_gate(sym, w, sa, price, now_et):
     if not ENTRY_SMOOTH_GUARD_ENABLED:
         return 'GO', 'disabled'
     is_crypto = w['is_crypto']
     bw = bounce_watchlist.get(sym)
     sig_close = float(sa.pending_entry_price or (bw or {}).get('signal_close') or 0)
-
     with _state_lock:
         ai_entry = dict((_daily_state.get('ai_plan') or {}).get(sym) or {})
-
     if not is_crypto:
         min_open = (now_et.hour * 60 + now_et.minute) - (9 * 60 + 30)
         today_s = str(now_et.date())
@@ -8692,10 +8149,8 @@ def _smooth_entry_gate(sym, w, sa, price, now_et):
             bw['today_open_date'] = today_s
             bw['today_open'] = float(price) if min_open <= 2 else _fetch_today_open_once(sym, price)
         t_open = float((bw or {}).get('today_open') or price)
-
         if (not DIP_ENTRY_ENABLED) and min_open > ENTRY_CUTOFF_MINUTES:
             return 'EXPIRED', f"missed_entry_cutoff({min_open}m>{ENTRY_CUTOFF_MINUTES}m)"
-
         # تطبيق قرار الذكاء الاصطناعي الصباحي (استبعاد أو انتظار تصحيح عند سعر معين)
         if ai_entry:
             ai_dec = ai_entry.get('decision')
@@ -8705,11 +8160,9 @@ def _smooth_entry_gate(sym, w, sa, price, now_et):
                 mx = float(ai_entry.get('max_entry_price') or 0)
                 if mx > 0 and price > mx:
                     return 'WAIT', f"ai_dip_wait({price:.4f}>{mx:.4f})"
-
         # ─── الدخول على النزلة: سعر الإشارة - 0.5 ATR | آخر موعد 15:55 ET وإلا تُلغى الصفقة ───
         if DIP_ENTRY_ENABLED:
             return _dip_entry_gate(sym, w, sa, bw, price, now_et, sig_close)
-
         if min_open <= ENTRY_FAST_OPEN_MINUTES:
             max_p = sig_close * (1.0 + ENTRY_FAST_OPEN_MAX_GAP_PCT) if sig_close > 0 else 0.0
             if max_p > 0 and price > max_p:
@@ -8738,11 +8191,9 @@ def _smooth_entry_gate(sym, w, sa, price, now_et):
         if sig_close > 0 and price > sig_close:
             return 'WAIT', f"crypto_wait_dip({price:.4f}>{sig_close:.4f})"
         return 'GO', 'ok_crypto_at_or_below'
-
 def _check_watchlist_entry(sym):
     with _entry_lock:
         _check_watchlist_entry_locked(sym)
-
 def _reject_entry(sym, reason, stage, price, _log=True):
     print(f"   ⛔ confluence blocked {sym}: {stage}: {reason}")
     if _log:
@@ -8757,7 +8208,6 @@ def _reject_entry(sym, reason, stage, price, _log=True):
         pass
     _record_stage4_rejected(sym, reason, stage=stage, price=price)
     _consume_bounce(sym, f"{stage}:{reason}")
-
 def _check_watchlist_entry_locked(sym):
     w = watchlist.get(sym)
     if not w: return
@@ -8803,7 +8253,7 @@ def _check_watchlist_entry_locked(sym):
             sa.update_bar(price, datetime.now(timezone.utc))
             if not w.get('_ai_veto_logged'):
                 w['_ai_veto_logged'] = True
-                print(f"   🤖🚫 {sym}: {gate_why} (يبقى في قائمة تيليجرام لإمكانية الموافقة اليدوية)")
+                print(f"    {sym}: {gate_why} (يبقى في قائمة تيليجرام لإمكانية الموافقة اليدوية)")
             return
         if gate_st == 'EXPIRED':
             _reject_entry(sym, gate_why, "smooth_entry_guard", price)
@@ -8836,9 +8286,8 @@ def _check_watchlist_entry_locked(sym):
             _bw_w = bounce_watchlist.get(sym)
             if _bw_w and time.time() - _bw_w.get('_rr_wait_log_ts', 0) >= SECTOR_RR_WAIT_LOG_SEC:
                 _bw_w['_rr_wait_log_ts'] = time.time()
-                print(f"   🔄 توزيع القطاعات {sym}: {rr_why} (ينتظر دوره دون إلغاء)")
+                print(f"    توزيع القطاعات {sym}: {rr_why} (ينتظر دوره دون إلغاء)")
             return
-
     st = sa.on_trade(price, datetime.now(timezone.utc))
     if S3_HOT_CANDIDATES_ONLY:
         if not sa.is_hot_candidate() and not st.get('fire'):
@@ -8854,7 +8303,7 @@ def _check_watchlist_entry_locked(sym):
             _bw_w = bounce_watchlist.get(sym)
             if _bw_w and time.time() - _bw_w.get('_rr_wait_log_ts', 0) >= SECTOR_RR_WAIT_LOG_SEC:
                 _bw_w['_rr_wait_log_ts'] = time.time()
-                print(f"   🔄 توزيع القطاعات {sym}: {rr_why2}")
+                print(f"    توزيع القطاعات {sym}: {rr_why2}")
             return
         try: _bridge_diag['stage4']['checked'] += 1
         except Exception: pass
@@ -8965,7 +8414,6 @@ def _check_watchlist_entry_locked(sym):
         with _state_lock:
             _daily_state['stage3_bounce_details'].pop(sym, None)
         _save_daily_state()
-
 def _monitor_watchlist():
     sec_counts = _open_sector_counts()
     with _state_lock:
@@ -8999,7 +8447,6 @@ def _monitor_watchlist():
     for sym in ordered:
         try: _check_watchlist_entry(sym)
         except Exception as e: print(f"   ⚠️ watch {sym}: {e}")
-
 def start_watchlist_monitor(interval_sec=ENTRY_MONITOR_NORMAL_SEC):
     def loop():
         while True:
@@ -9020,10 +8467,8 @@ def start_watchlist_monitor(interval_sec=ENTRY_MONITOR_NORMAL_SEC):
             time.sleep(_sleep)
             _monitor_watchlist()
     threading.Thread(target=loop, daemon=True).start()
-    print(f"   🔭 watchlist monitor started (normal={interval_sec}s | open_fast={ENTRY_MONITOR_FAST_SEC}s)")
-
+    print(f"    watchlist monitor started (normal={interval_sec}s | open_fast={ENTRY_MONITOR_FAST_SEC}s)")
 # ─── مجدول الذكاء الاصطناعي الصباحي (مرة واحدة يومياً الساعة 9:00 صباحاً بتوقيت نيويورك) ───
-
 # ──────────────────────────────────────────────────────────────────────────────
 # تقرير المرشحين التفصيلي (تيليجرام) - عرض فقط. أي خطأ فيه يرجّع الشكل القديم دون إيقاف البوت.
 # يعرض لكل مرشح: الموقع من الدعم/المقاومة + الإشارة + الأخبار + سبب قرار الذكاء الاصطناعي.
@@ -9039,9 +8484,7 @@ _CTX_AR = {
     'MID_RANGE_NO_CLEAR_LEVEL':        ("ليس على دعم", "لا مستوى واضح قريب"),
 }
 _STRENGTH_AR = {'daily_minor': 'يومي', 'weekly': 'أسبوعي', 'monthly': 'شهري'}
-_NEWS_AR = {'POSITIVE': '🟢 إيجابية', 'NEGATIVE': '🔴 سلبية', 'NEUTRAL': '⚪ محايدة'}
-
-
+_NEWS_AR = {'POSITIVE': ' إيجابية', 'NEGATIVE': ' سلبية', 'NEUTRAL': '⚪ محايدة'}
 def _rep_zone(z):
     """سطر مختصر لمنطقة: النطاق + القوة + اللمسات + البعد."""
     if not z:
@@ -9049,15 +8492,11 @@ def _rep_zone(z):
     rng = f"${z['from']:.2f}" if abs(float(z['to']) - float(z['from'])) < 1e-9 else f"${z['from']:.2f}${z['to']:.2f}"
     stg = _STRENGTH_AR.get(z.get('strength'), z.get('strength') or '-')
     return f"{rng} ({stg}، {z.get('touches', 0)} لمسة)  يبعد {z.get('distance_pct', 0):.1f}%"
-
-
 def _rep_num(x, nd=1, suffix=""):
     try:
         return f"{float(x):.{nd}f}{suffix}"
     except Exception:
         return "-"
-
-
 def _rep_candidate_block(it, b):
     """كتلة نص HTML لمرشح واحد."""
     sym = it.get('symbol')
@@ -9069,49 +8508,45 @@ def _rep_candidate_block(it, b):
         em, act = "✅", "دخول طبيعي عند الافتتاح"
     elif dec == 'DIP_ONLY':
         mx = it.get('max_entry_price')
-        em, act = "🎯", (f"انتظار تصحيح ≤ ${float(mx):.2f}" if mx else "انتظار تصحيح")
+        em, act = "", (f"انتظار تصحيح ≤ ${float(mx):.2f}" if mx else "انتظار تصحيح")
     else:
-        em, act = "🚫", "مستبعد"
+        em, act = "", "مستبعد"
     t1_s = f" | أول هدف ${float(t1):.2f} [{pm}]" if t1 else f" | [{pm}]"
     out = [f"{em} <b>#{rk} {_h(sym)}</b> [{_h(_resolve_unified_sector(sym))}]  {act}{t1_s}"]
     if not b:
         if it.get('reason_ar'):
             out.append(f"   ↳ <i>{_h(it['reason_ar'])}</i>")
         return "\n".join(out)
-
     lc = b.get('levels_context') or {}
     if lc.get('status') == 'ok':
         pos, room_txt = _CTX_AR.get(lc.get('entry_context'), ("-", "-"))
-        out.append(f"   📍 <b>الموقع:</b> {pos} | {room_txt}")
-        out.append(f"   🟩 أقرب دعم: {_h(_rep_zone(lc.get('nearest_support')))}")
-        out.append(f"   🟥 أقرب مقاومة: {_h(_rep_zone(lc.get('nearest_resistance')))}")
+        out.append(f"    <b>الموقع:</b> {pos} | {room_txt}")
+        out.append(f"    أقرب دعم: {_h(_rep_zone(lc.get('nearest_support')))}")
+        out.append(f"    أقرب مقاومة: {_h(_rep_zone(lc.get('nearest_resistance')))}")
         nsr = lc.get('next_strong_resistance')
         if lc.get('open_air_above'):
-            out.append("   🚀 أول مقاومة قوية: سماء مفتوحة (لا سقف قوي فوق السعر)")
+            out.append("    أول مقاومة قوية: سماء مفتوحة (لا سقف قوي فوق السعر)")
         elif nsr:
-            out.append(f"   🧱 أول مقاومة قوية: {_h(_rep_zone(nsr))} → مساحة صعود {_rep_num(lc.get('room_to_strong_resistance_pct'), 1, '%')}")
+            out.append(f"    أول مقاومة قوية: {_h(_rep_zone(nsr))} → مساحة صعود {_rep_num(lc.get('room_to_strong_resistance_pct'), 1, '%')}")
     else:
-        out.append("   📍 الدعم والمقاومة: غير متاح (بيانات تاريخية غير كافية)")
-
+        out.append("    الدعم والمقاومة: غير متاح (بيانات تاريخية غير كافية)")
     out.append(
-        f"   📊 <b>الإشارة:</b> سكور {_rep_num(b.get('bot_rank_score'), 1)} | حجم نسبي {_rep_num(b.get('rvol'), 2, 'x')} | "
+        f"    <b>الإشارة:</b> سكور {_rep_num(b.get('bot_rank_score'), 1)} | حجم نسبي {_rep_num(b.get('rvol'), 2, 'x')} | "
         f"مشترين {_rep_num(b.get('buyer_pct_10d'), 0, '%')} | CMF {_rep_num(b.get('cmf_20d'), 2)} | "
         f"قوة نسبية vs QQQ {_rep_num(b.get('rs5_vs_qqq'), 2)}"
     )
     out.append(
-        f"   📈 جاب الافتتاح {_rep_num(b.get('premarket_gap_pct'), 2, '%')} | 5 أيام {_rep_num(b.get('ret_5d_pct'), 1, '%')} | "
+        f"    جاب الافتتاح {_rep_num(b.get('premarket_gap_pct'), 2, '%')} | 5 أيام {_rep_num(b.get('ret_5d_pct'), 1, '%')} | "
         f"عن قمة 52 أسبوع {_rep_num(b.get('dist_from_52w_high_pct'), 1, '%')}"
     )
     heads = [str(h) for h in (b.get('news_headlines') or [])[:2]]
     fund = (b.get('fundamental') or {}).get('decision')
-    out.append(f"   📰 <b>الأخبار:</b> {_NEWS_AR.get(str(b.get('news_vote') or 'NEUTRAL').upper(), '⚪ محايدة')} | فحص أساسي: {_h(fund or '-')}")
+    out.append(f"    <b>الأخبار:</b> {_NEWS_AR.get(str(b.get('news_vote') or 'NEUTRAL').upper(), '⚪ محايدة')} | فحص أساسي: {_h(fund or '-')}")
     for h in heads:
         out.append(f"       {_h(safe_truncate(h, 110))}")
     if it.get('reason_ar'):
-        out.append(f"   🧠 <i>{_h(it['reason_ar'])}</i>")
+        out.append(f"    <i>{_h(it['reason_ar'])}</i>")
     return "\n".join(out)
-
-
 def _rep_top_pick_line(ordered, briefs):
     """سطر المرشح الأول: مبني على أرقام البوت نفسها لا على تخمين."""
     top = next((x for x in ordered if x.get('decision') != 'VETO'), None)
@@ -9131,9 +8566,7 @@ def _rep_top_pick_line(ordered, briefs):
     nv = str(b.get('news_vote') or 'NEUTRAL').upper()
     bits.append({'POSITIVE': 'أخبار إيجابية', 'NEGATIVE': 'أخبار سلبية'}.get(nv, 'أخبار محايدة'))
     bits.append(f"سكور {_rep_num(b.get('bot_rank_score'), 1)}")
-    return f"🥇 <b>المرشح الأول: {_h(top['symbol'])}</b>  " + "، ".join(bits)
-
-
+    return f" <b>المرشح الأول: {_h(top['symbol'])}</b>  " + "، ".join(bits)
 def _send_long_telegram(lines, disable_notification=False):
     """يقسم القائمة على أكثر من رسالة عند الحاجة (بدون قطع كتلة مرشح في المنتصف)."""
     chunk, size = [], 0
@@ -9146,8 +8579,6 @@ def _send_long_telegram(lines, disable_notification=False):
         size += add
     if chunk:
         send_telegram("\n".join(chunk), disable_notification=disable_notification)
-
-
 def run_ai_morning_filter_once():
     if not (AI_FILTER_ENABLED and GEMINI_API_KEY):
         return False
@@ -9162,7 +8593,6 @@ def run_ai_morning_filter_once():
         return True
     if _kv_get('ai_call_date') == today_iso:
         return True   # استُهلكت رسالة اليوم: يكمل البوت بترتيبه
-
     # مزامنة كافة أسهم قائمة التحضير قبل التحليل الصباحي لضمان جاهزية إشارات اليوم
     for sym in list(watchlist.keys()):
         if sym in open_trades or sym in user_rej or is_blacklisted(sym):
@@ -9171,7 +8601,6 @@ def run_ai_morning_filter_once():
         if w:
             try: _ensure_indicator_synced(sym, w)
             except Exception: pass
-
     ready_items = []
     for sym, w in list(watchlist.items()):
         if sym in open_trades or sym in user_rej or is_blacklisted(sym):
@@ -9179,10 +8608,8 @@ def run_ai_morning_filter_once():
         sa = w.get('superatr')
         if (sa and getattr(sa, 'confluence_entry_ready', False)) or (sym in bounce_watchlist):
             ready_items.append((float(w.get('rank_score') or 0.0), sym))
-
     ready_items.sort(key=lambda x: (-x[0], x[1]))
     ready_syms = [s for _, s in ready_items]
-
     if not ready_syms:
         with _state_lock:
             _daily_state['ai_plan_meta'] = {
@@ -9191,16 +8618,14 @@ def run_ai_morning_filter_once():
                 'approved': 0, 'dip': 0, 'veto': 0, 'extra_skipped': 0
             }
         _save_daily_state()
-        print("   🤖 [AI Morning] لا توجد أسهم جاهزة للدخول اليوم (0 CONFLUENCE_READY)")
+        print("    [AI Morning] لا توجد أسهم جاهزة للدخول اليوم (0 CONFLUENCE_READY)")
         return True
-
-    print(f"   🤖 [AI Morning] بدأ الفلترة الصباحية الوحيدة لـ {min(len(ready_syms), AI_FILTER_MAX_CANDIDATES)}/{len(ready_syms)} مرشح جاهز...")
+    print(f"    [AI Morning] بدأ الفلترة الصباحية الوحيدة لـ {min(len(ready_syms), AI_FILTER_MAX_CANDIDATES)}/{len(ready_syms)} مرشح جاهز...")
     ok, plan, status = run_ai_morning_filter(ready_syms)
     if not ok:
         print(f"   ⚠️️ [AI Morning] فشل: {status}")
         send_telegram("⚠️ فشل طلب الذكاء الاصطناعي اليوم  لن يُعاد الطلب، والبوت يكمل بترتيبه.")
         return False
-
     try:
         _update_pinned_dashboard(force_new_pin=False, capture_snapshot=False, view="candidates", page=0)
     except Exception:
@@ -9209,8 +8634,8 @@ def run_ai_morning_filter_once():
     if CANDIDATE_REPORT_ENABLED:
         try:
             _hdr = [
-                f"🤖 <b>خطة الذكاء الاصطناعي الصباحية  {_h(MODE_TAG)}</b>",
-                f"🕒 {now_et.strftime('%Y-%m-%d %H:%M ET')} (قبل الافتتاح بـ 30 دقيقة)",
+                f" <b>خطة الذكاء الاصطناعي الصباحية  {_h(MODE_TAG)}</b>",
+                f" {now_et.strftime('%Y-%m-%d %H:%M ET')} (قبل الافتتاح بـ 30 دقيقة)",
             ]
             _top = _rep_top_pick_line(ordered, _last_ai_briefs)
             if _top:
@@ -9224,15 +8649,15 @@ def run_ai_morning_filter_once():
             if _extra > 0:
                 _body.append(f"ℹ️ بقية الأسهم الجاهزة ({_extra}) تُدار بترتيب البوت الرقمي التلقائي.")
             _body.append("<i>الترتيب: المستبعد بأخبار/مخاطر سلبية آخراً ← ثم أولوية الدعم/المقاومة ← ثم قوة الخبر والسيولة. "
-                         "للرفض أو الموافقة اليدوية افتح تبويب 🎯 المرشحون في الرسالة المثبتة قبل 9:30 ص.</i>")
+                         "للرفض أو الموافقة اليدوية افتح تبويب  المرشحون في الرسالة المثبتة قبل 9:30 ص.</i>")
             _send_long_telegram(_hdr + _body, disable_notification=False)
             print(f"   ✅ [AI Morning] اكتملت خطة اليوم ({len(ordered)} سهم) - تقرير تفصيلي")
             return True
         except Exception as e:
             print(f"   ⚠️ candidate report failed, using short message: {str(e)[:100]}")
     lines = [
-        f"🤖 <b>خطة الذكاء الاصطناعي الصباحية  {_h(MODE_TAG)}</b>",
-        f"🕒 {now_et.strftime('%Y-%m-%d %H:%M ET')} (قبل الافتتاح بـ 30 دقيقة)",
+        f" <b>خطة الذكاء الاصطناعي الصباحية  {_h(MODE_TAG)}</b>",
+        f" {now_et.strftime('%Y-%m-%d %H:%M ET')} (قبل الافتتاح بـ 30 دقيقة)",
         ""
     ]
     for it in ordered:
@@ -9247,22 +8672,21 @@ def run_ai_morning_filter_once():
             act = "دخول طبيعي عند الافتتاح"
         elif dec == 'DIP_ONLY':
             mx = it.get('max_entry_price')
-            em = "🎯"
+            em = ""
             act = f"انتظار تصحيح ≤ ${mx:.2f}" if mx else "انتظار تصحيح"
         else:
-            em = "🚫"
+            em = ""
             act = "مستبعد"
         t1_s = f" | أول هدف: ${t1:.2f} [{pm}]" if t1 else f" | [{pm}]"
         lines.append(f"{em} <b>#{rk} {_h(sym)}</b> [{_h(_resolve_unified_sector(sym))}]  {act}{t1_s}")
         if rsn:
             lines.append(f"   ↳ <i>{_h(rsn)}</i>")
-
     extra_sk = max(0, len(ready_syms) - AI_FILTER_MAX_CANDIDATES)
     if extra_sk > 0:
         lines.append("")
         lines.append(f"ℹ️ بقية الأسهم الجاهزة ({extra_sk}) تُدار بترتيب البوت الرقمي التلقائي.")
     lines.append("")
-    lines.append("<i>للرفض أو الموافقة اليدوية افتح تبويب 🎯 المرشحون في الرسالة المثبتة قبل 9:30 ص.</i>")
+    lines.append("<i>للرفض أو الموافقة اليدوية افتح تبويب  المرشحون في الرسالة المثبتة قبل 9:30 ص.</i>")
     send_telegram("\n".join(lines), disable_notification=False)
     print(f"   ✅ [AI Morning] اكتملت خطة اليوم ({len(ordered)} سهم) وتحدّثت لوحة تيليجرام")
     return True
@@ -9271,19 +8695,16 @@ def run_ai_morning_filter_once():
 # لا يغيّر شروط الإشارة ولا الخروج ولا الوقف ولا جني الأرباح إطلاقاً.
 # ==============================================================================
 import csv as _csv
-
 DECISION_LOG_FILE            = f"bot_decisions_log_{MODE_SUFFIX}.csv"
 DECISION_LOG_DASH_ROWS       = 10      # عدد الأسطر في تبويب السجل بالرسالة المثبتة
 TG_VISIBILITY_ENABLED        = True    # رسائل تيليجرام الإضافية (احتياطي/إسقاط/ملخص اليوم)
 EOD_SUMMARY_MINUTE_ET        = 5       # ملخص اليوم 16:05 ET
-
 DECISION_LOG_COLS = ["datetime_et", "symbol", "status", "reason", "stage", "price", "reason_en"]
 _dlog_lock = threading.Lock()
-
 _DLOG_ICON = {
-    'PREPARED': '🎯', 'EXECUTED': '✅', 'EXECUTED_NEXT_BAR': '✅', 'FALLBACK_EXECUTED': '✅',
-    'SKIPPED': '⏭️', 'SKIPPED_FALLBACK': '↪️', 'EXCLUDED': '🚫', 'AI_VETO': '🤖🚫',
-    'FALLBACK_SKIPPED': '⏭️', 'FALLBACK_DROPPED': '🗑️', 'FALLBACK_EXPIRED': '⌛',
+    'PREPARED': '', 'EXECUTED': '✅', 'EXECUTED_NEXT_BAR': '✅', 'FALLBACK_EXECUTED': '✅',
+    'SKIPPED': '⏭️', 'SKIPPED_FALLBACK': '↪️', 'EXCLUDED': '', 'AI_VETO': '',
+    'FALLBACK_SKIPPED': '⏭️', 'FALLBACK_DROPPED': '️', 'FALLBACK_EXPIRED': '⌛',
     'NO_CANDIDATES': '⚪', 'MISSED_WINDOW': '⚠️', 'NO_PREP': '⚠️',
 }
 _DLOG_AR = {
@@ -9293,7 +8714,6 @@ _DLOG_AR = {
     'FALLBACK_DROPPED': 'احتياطي: سقط', 'FALLBACK_EXPIRED': 'احتياطي: انتهى',
     'NO_CANDIDATES': 'لا مرشحين', 'MISSED_WINDOW': 'فات الموعد', 'NO_PREP': 'لا تجهيز',
 }
-
 _REASON_EN_RULES = [
     (r"spread|سبريد", "WIDE SPREAD"),
     (r"كاش|مسوّ|مسو|settled|buying power|insufficient|رصيد", "NO SETTLED CASH"),
@@ -9318,14 +8738,12 @@ _REASON_EN_RULES = [
     (r"انتهت فرصة|FALLBACK EXPIRED", "NEXT-BAR WINDOW ENDED"),
     (r"رفض|rejected|forbidden|not tradable|غير قابل|execute", "BROKER / EXECUTION"),
 ]
-
 _STATUS_EN = {
     'PREPARED': 'READY FOR DIP ENTRY', 'EXECUTED': 'BOUGHT', 'EXECUTED_NEXT_BAR': 'BOUGHT (NEXT BAR)',
     'FALLBACK_EXECUTED': 'BOUGHT (NEXT-BAR FALLBACK)', 'NO_CANDIDATES': 'NO CANDIDATES TODAY',
     'MISSED_WINDOW': 'BOT NOT RUNNING 15:30-15:55', 'NO_PREP': 'MARKET CLOSED AT PREP TIME',
     'FALLBACK_EXPIRED': 'NEXT-BAR WINDOW ENDED',
 }
-
 def _reason_en(reason):
     r = str(reason or "")
     for pat, en in _REASON_EN_RULES:
@@ -9337,13 +8755,11 @@ def _reason_en(reason):
     if r and all(ord(ch) < 128 for ch in r):
         return r[:44]
     return "OTHER (see Telegram/CSV)"
-
 def _f2(x, nd=2, default="-"):
     try:
         return f"{float(x):.{nd}f}"
     except Exception:
         return default
-
 def _dlog(sym, status, reason="", stage="", price=None):
     """سطر واحد جديد في ملف السجل (وضع Append  لا يمسح القديم أبداً). لا يرمي أي خطأ."""
     try:
@@ -9360,12 +8776,11 @@ def _dlog(sym, status, reason="", stage="", price=None):
                 if is_new:
                     w.writerow(DECISION_LOG_COLS)
                 w.writerow(row)
-        print(f"   📜 LOG {row[1]} | {row[2]} | {reason_s[:90]}")
+        print(f"    LOG {row[1]} | {row[2]} | {reason_s[:90]}")
         return True
     except Exception as e:
         print(f"   ⚠️ decision log: {e}")
         return False
-
 def _dlog_read_tail(max_bytes=400000):
     try:
         if not os.path.exists(DECISION_LOG_FILE):
@@ -9390,14 +8805,11 @@ def _dlog_read_tail(max_bytes=400000):
     except Exception as e:
         print(f"   ⚠️ decision log read: {e}")
         return []
-
 def _dlog_tail(n=10):
     return _dlog_read_tail()[-int(n):]
-
 def _dlog_today_rows(day=None):
     day = (day or datetime.now(ET).date()).isoformat()
     return [r for r in _dlog_read_tail() if str(r.get('datetime_et', '')).startswith(day)]
-
 def _tg_vis(msg, silent=True):
     if not TG_VISIBILITY_ENABLED:
         return
@@ -9405,28 +8817,25 @@ def _tg_vis(msg, silent=True):
         send_telegram(msg, disable_notification=silent)
     except Exception as e:
         print(f"   ⚠️ tg visibility: {e}")
-
 def _dlog_reject(sym, reason, stage, price):
     """ربط داخل _reject_entry: كل رفض نهائي يتسجل بسببه."""
     _dlog(sym, 'SKIPPED', f"{stage}: {reason}", stage, price)
-
 def _send_log_text(n=15):
     rows = list(reversed(_dlog_tail(n)))
     if not rows:
-        send_telegram("📜 السجل فاضي لحد دلوقتي.", disable_notification=True)
+        send_telegram(" السجل فاضي لحد دلوقتي.", disable_notification=True)
         return
-    lines = [f"📜 <b>سجل قرارات البوت  آخر {len(rows)}  {_h(MODE_TAG)}</b>"]
+    lines = [f" <b>سجل قرارات البوت  آخر {len(rows)}  {_h(MODE_TAG)}</b>"]
     for r in rows:
         st = r.get('status', '')
         lines.append(f"{_DLOG_ICON.get(st, '')} {_h(str(r.get('datetime_et', ''))[5:16])} <b>{_h(r.get('symbol', ''))}</b> "
                      f"| {_h(_DLOG_AR.get(st, st))} | {_h(safe_truncate(r.get('reason', ''), 110))}")
     send_telegram("\n".join(lines), disable_notification=True)
-
 def _send_eod_summary(day=None):
     day = day or datetime.now(ET).date()
     rows = _dlog_today_rows(day)
     cnt = Counter(r.get('status', '') for r in rows)
-    lines = [f"🧾 <b>{_h(MODE_TAG)} ملخص اليوم {day}</b>"]
+    lines = [f" <b>{_h(MODE_TAG)} ملخص اليوم {day}</b>"]
     if not rows:
         lines.append("ما فيش أي قرارات مسجلة النهارده (ما فيش مرشحين النهارده أو السعر ما نزلش لنقطة الدخول).")
         send_telegram("\n".join(lines), disable_notification=True)
@@ -9434,16 +8843,15 @@ def _send_eod_summary(day=None):
     ex = [r for r in rows if r.get('status') in ('EXECUTED', 'FALLBACK_EXECUTED', 'EXECUTED_NEXT_BAR')]
     sk = [r for r in rows if r.get('status') in ('SKIPPED', 'SKIPPED_FALLBACK', 'FALLBACK_SKIPPED')]
     exl = [r for r in rows if r.get('status') in ('EXCLUDED', 'AI_VETO')]
-    lines.append(f"🎯 مُحضَّر: {cnt.get('PREPARED', 0) + cnt.get('AI_VETO', 0)} | ✅ نُفّذ: {len(ex)} | ⏭️ تُخطّي: {len(sk)} | 🚫 مستبعد: {len(exl)}")
+    lines.append(f" مُحضَّر: {cnt.get('PREPARED', 0) + cnt.get('AI_VETO', 0)} | ✅ نُفّذ: {len(ex)} | ⏭️ تُخطّي: {len(sk)} |  مستبعد: {len(exl)}")
     for r in ex[:10]:
         lines.append(f"✅ <b>{_h(r['symbol'])}</b> @ {_h(r.get('price', ''))}")
     for r in sk[:12]:
         lines.append(f"⏭️ <b>{_h(r['symbol'])}</b>  {_h(safe_truncate(r.get('reason', ''), 100))}")
     for r in exl[:12]:
-        lines.append(f"🚫 <b>{_h(r['symbol'])}</b>  {_h(safe_truncate(r.get('reason', ''), 100))}")
+        lines.append(f" <b>{_h(r['symbol'])}</b>  {_h(safe_truncate(r.get('reason', ''), 100))}")
     lines.append("<i>اكتب 4 أو /log لعرض آخر 15 سطر من السجل.</i>")
     send_telegram("\n".join(lines), disable_notification=True)
-
 def _generate_log_chart_png(d, out_path=PERF_CHART_FILE):
     if not MATPLOTLIB_OK:
         return False
@@ -9504,10 +8912,9 @@ def _generate_log_chart_png(d, out_path=PERF_CHART_FILE):
             if fig is not None:
                 try: plt.close(fig)
                 except Exception: pass
-
 def _build_log_caption(upd):
     rows = list(reversed(_dlog_tail(DECISION_LOG_DASH_ROWS)))
-    lines = [f"📜 <b>سجل قرارات البوت  آخر {len(rows)}  {_h(MODE_TAG)}</b>", f"🕒 آخر تحديث: {upd}"]
+    lines = [f" <b>سجل قرارات البوت  آخر {len(rows)}  {_h(MODE_TAG)}</b>", f" آخر تحديث: {upd}"]
     if not rows:
         lines.append("السجل فاضي لحد دلوقتي.")
     for r in rows:
@@ -9516,13 +8923,10 @@ def _build_log_caption(upd):
                      f"{_h(_DLOG_AR.get(st, st))}  {_h(safe_truncate(r.get('reason', ''), 30))}")
     lines.append("<i>اكتب 4 لعرض السجل كامل كرسالة.</i>")
     return "\n".join(lines)
-
-
 def start_ai_morning_scheduler():
     if not (AI_FILTER_ENABLED and GEMINI_API_KEY):
-        print("   🤖 AI Morning Scheduler: معطّل (أضف GEMINI_API_KEY في .env لتفعيله)")
+        print("    AI Morning Scheduler: معطّل (أضف GEMINI_API_KEY في .env لتفعيله)")
         return
-
     def loop():
         last_fail_ts = 0.0
         while True:
@@ -9545,10 +8949,8 @@ def start_ai_morning_scheduler():
                 print(f"   ⚠️ AI morning scheduler: {e}")
                 last_fail_ts = time.time()
             time.sleep(20)
-
     threading.Thread(target=loop, daemon=True).start()
-    print(f"   🤖 AI Morning Scheduler started (runs ONCE daily @ {AI_FILTER_HOUR_ET:02d}:{AI_FILTER_MINUTE_ET:02d} ET)")
-
+    print(f"    AI Morning Scheduler started (runs ONCE daily @ {AI_FILTER_HOUR_ET:02d}:{AI_FILTER_MINUTE_ET:02d} ET)")
 def _crypto_bar_tick(ticker, t, price):
     today = datetime.now(timezone.utc).date().isoformat()
     last = t.get('_crypto_bar_date')
@@ -9564,7 +8966,6 @@ def _crypto_bar_tick(ticker, t, price):
         _save_trade_state(ticker)
         _bar_close_exit_check(ticker, t, close)
     t['_crypto_bar_close'] = price
-
 def _lookup_manual_exit_price(sym, t):
     try:
         q_syms = [sym, sym.replace('/', '')] if _is_crypto(sym) else [sym]
@@ -9597,7 +8998,6 @@ def _lookup_manual_exit_price(sym, t):
     px = _get_latest_price(sym)
     if px and px > 0: return float(px)
     return float(t.get('last_price') or t.get('last_bar_close') or t.get('entry') or 0.0)
-
 def sync_closed_positions_from_alpaca():
     with _trades_lock:
         tracked = list(open_trades.keys())
@@ -9648,10 +9048,9 @@ def sync_closed_positions_from_alpaca():
                     _reason_sync += " [سعر تقديري: لم يُعثر على تنفيذ بيع في Alpaca]"
                 _notify_exit(sym, t, _reason_sync, exit_px, qty_rem, True)
                 _cleanup_tp(sym, t.get('trade_id'))
-                print(f"   🔄 [Sync] {sym}: رُصد إغلاق يدوي/خارجي على Alpaca @ {exit_px:.4f} ➔ تحرير مقعد الدخول")
+                print(f"    [Sync] {sym}: رُصد إغلاق يدوي/خارجي على Alpaca @ {exit_px:.4f} ➔ تحرير مقعد الدخول")
         finally:
             _sync_lk.release()
-
 def _is_preclose_guard_window(is_crypto):
     if is_crypto:
         return False
@@ -9664,7 +9063,6 @@ def _is_preclose_guard_window(is_crypto):
     except Exception:
         pass
     return False
-
 @_with_trade_lock()
 def _monitor_single_trade(ticker, t, cached_price=None):
     try:
@@ -9701,7 +9099,6 @@ def _monitor_single_trade(ticker, t, cached_price=None):
             else: _check_tp_software(ticker, t, price)
     except Exception:
         pass
-
 def start_trade_monitor(interval_sec=10):
     def loop():
         tick_n = 0
@@ -9730,7 +9127,6 @@ def start_trade_monitor(interval_sec=10):
                 if t:
                     _monitor_single_trade(ticker, t, cached_price=pos_prices.get(ticker))
     threading.Thread(target=loop, daemon=True).start()
-
 @_with_trade_lock()
 def check_time_stop(ticker, price=0.0):
     if not TIME_STOP_ENABLED: return False   # الوقف الزمني ملغي
@@ -9774,7 +9170,6 @@ def check_time_stop(ticker, price=0.0):
     else:
         _save_trade_state(ticker)
     return True
-
 def start_time_stop_monitor(interval_sec=3600):
     def loop():
         while True:
@@ -9783,7 +9178,6 @@ def start_time_stop_monitor(interval_sec=3600):
                 try: check_time_stop(ticker)
                 except Exception as e: print(f"   ⚠️ time-stop {ticker}: {e}")
     threading.Thread(target=loop, daemon=True).start()
-
 def start_bar_close_scheduler():
     """تقديم فحص الإغلاق إلى 15:55 (قبل إغلاق السوق بـ 5 دقائق) لضمان التنفيذ داخل الجلسة."""
     def loop():
@@ -9823,7 +9217,6 @@ def start_bar_close_scheduler():
             except Exception as e:
                 print(f"   ⚠️ scheduler: {e}")
     threading.Thread(target=loop, daemon=True).start()
-
 def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
                         fundamental_decision="PASS", notional_override=None,
                         atr_at_entry=None, ticket=None):
@@ -9835,10 +9228,8 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
         return (False, f"السوق مغلق ({now_et.date()})", None)
     notional = notional_override if notional_override else NOTIONAL_PER_TRADE
     notional = max(MIN_NOTIONAL, round(float(notional), 2))
-
     minutes = now_et.hour * 60 + now_et.minute
     in_rth = _is_regular_market_open(now_et)
-
     if not is_crypto and DIP_ENTRY_ENABLED and _dip_deadline_passed(now_et):
         return (False, f"dip_deadline_passed({DIP_ENTRY_DEADLINE_HOUR}:{DIP_ENTRY_DEADLINE_MIN:02d} ET): لا شراء", None)
     if ENTRY_SMOOTH_GUARD_ENABLED:
@@ -9851,17 +9242,14 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
             _min_utc = _now_utc.hour * 60 + _now_utc.minute
             if _min_utc > int(round(ENTRY_CRYPTO_CUTOFF_HOURS * 60)):
                 return (False, f"missed_crypto_cutoff({_min_utc}m)", None)
-
     ok_comp, comp_reason = _compliance_buy_check(ticker, notional, in_rth)
     if not ok_comp:
         return (False, comp_reason, None)
-
     # ─── تأكيد أخير للسبريد قبل إرسال أمر الشراء لـ Alpaca مباشرة ───
     if not is_crypto:
         sp_gate, _, sp_why = _check_pre_entry_spread(ticker, ref_price=entry_estimate)
         if sp_gate == 'WAIT':
             return (False, f"temporary: {sp_why}", None)
-
     try:
         _cancel_conflicting_open_orders(ticker, OrderSide.BUY)
         if is_crypto:
@@ -9892,7 +9280,6 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
     except Exception as e:
         _notify_urgent(f"فشل إرسال أمر شراء {ticker}: {e}")
         return (False, f"فشل الشراء: {e}", None)
-
     filled_qty, actual_entry = 0.0, entry_estimate
     for _ in range(20):
         try:
@@ -9915,7 +9302,6 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
         except Exception:
             pass
         time.sleep(0.5)
-
     if filled_qty <= 0:
         try: trading.cancel_order_by_id(order.id)
         except Exception: pass
@@ -9931,7 +9317,6 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
         _invalidate_account_cache()
         if filled_qty <= 0:
             return (False, "لم يتم الامتلاء", None)
-
     atr_val = atr_at_entry or 0
     if atr_val > 0:
         actual_tp = round(actual_entry + max(TP_ATR_MULT * atr_val, actual_entry * 0.005), 4)
@@ -9941,7 +9326,6 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
         actual_tp = round(tp_estimate, 4) if actual_entry <= 0 else round(
             max(actual_entry + max(TP_ATR_MULT * atr_val, actual_entry * 0.005), actual_entry * (1 + TP_PCT * 0.5)), 4
         )
-
     with _state_lock:
         ai_entry = dict((_daily_state.get('ai_plan') or {}).get(ticker) or {})
     ai_first_target = None
@@ -9954,7 +9338,6 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
         except Exception:
             ai_first_target = None
         ai_reason = ai_entry.get('reason_ar') or None
-
     if PROFIT_LOCK_ENABLED:
         profit_mode, mode_reason = _select_profit_mode(ticker)
         ai_mode = str(ai_entry.get('profit_mode') or '').upper()
@@ -9969,9 +9352,7 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
         levels_summary = _format_profit_levels(profit_mode, actual_entry, atr_val, ai_first_target=ai_first_target)
     else:
         profit_mode, mode_reason, levels_summary = None, None, None
-
     sector_lbl = _resolve_unified_sector(ticker)
-
     trade_id = None
     try:
         conn = sqlite3.connect(DB_NAME, timeout=10)
@@ -9992,7 +9373,6 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
         conn.close()
     except Exception as e:
         print(f"   ⚠️ DB insert {ticker}: {e}")
-
     try:
         ind = indicators.get(ticker)
         if not ind:
@@ -10006,7 +9386,6 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
             }
     except Exception:
         pass
-
     tp_order_id = None
     if not PROFIT_LOCK_ENABLED:
         try:
@@ -10019,7 +9398,6 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
                 tp_order_id = str(tp_order.id)
         except Exception as e:
             print(f"   ⚠️ TP order {ticker}: {e}")
-
     with _trades_lock:
         open_trades[ticker] = {
             'trade_id': trade_id, 'ticket': ticket,
@@ -10050,11 +9428,9 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
         ai_note=ai_reason
     )
     return (True, "ok", {'qty': filled_qty, 'trade_id': trade_id, 'tp_order_id': tp_order_id, 'profit_mode': profit_mode})
-
 def _load_origin(raw):
     try: return json.loads(raw) if raw else {}
     except Exception: return {}
-
 def _ensure_positions_tracked(retries=3, wait=15):
     """يتأكد أن كل مركز مفتوح في Alpaca محمّل في open_trades بعد التشغيل/التحديث،
     ويعيد المزامنة تلقائياً، ثم ينبّه في التليجرام لو بقي شيء ناقصاً."""
@@ -10083,7 +9459,7 @@ def _ensure_positions_tracked(retries=3, wait=15):
             conn.close()
     except Exception:
         pass
-    print(f"   🗄️ DB={DB_NAME} | صفقات OPEN في القاعدة={db_open} | مراكز Alpaca={len(pm)} | محمّلة في البوت={len(tracked)}")
+    print(f"   ️ DB={DB_NAME} | صفقات OPEN في القاعدة={db_open} | مراكز Alpaca={len(pm)} | محمّلة في البوت={len(tracked)}")
     try:
         if missing:
             send_telegram("⚠️ <b>مراكز في Alpaca غير محمّلة في ذاكرة البوت بعد التشغيل:</b> "
@@ -10197,8 +9573,7 @@ def sync_open_trades_from_alpaca():
             synced += 1
         except Exception as e:
             print(f"   ⚠️ sync position {pos.symbol}: {e}")
-    print(f"   🔄 sync_open_trades: {synced} صفقة مفتوحة من Alpaca")
-
+    print(f"    sync_open_trades: {synced} صفقة مفتوحة من Alpaca")
 def load_indicators_from_trades():
     loaded = 0
     failed = 0
@@ -10217,8 +9592,7 @@ def load_indicators_from_trades():
         except Exception as e:
             failed += 1
             print(f"   ⚠️ load_ind {sym}: {e}")
-    print(f"   📊 load_indicators: {loaded} محمّل | {failed} فشل")
-
+    print(f"    load_indicators: {loaded} محمّل | {failed} فشل")
 def restore_watchlist_from_state():
     loaded_w = 0
     loaded_b = 0
@@ -10306,9 +9680,7 @@ def _trend_quality_ok(df):
         return True, "ok"
     except Exception as e:
         return True, f"skip:{str(e)[:40]}"
-
 _DYN_ETF_SET = set()
-
 def _classify_asset(sym):
     if _is_crypto(sym): return "crypto"
     if sym in _DYN_ETF_SET: return "etf"
@@ -10316,7 +9688,6 @@ def _classify_asset(sym):
     if sym in FULL_WATCHLIST and FULL_WATCHLIST.get(sym, "").find("ETF") >= 0: return "etf"
     if sym in {"QQQ", "XBI", "SMH", "SOXX", "XSD", "ARKK", "XME"}: return "etf"
     return "stock"
-
 def _liq_atr_thresholds(sym, is_high_vol):
     cls = _classify_asset(sym)
     if cls == "crypto":
@@ -10338,7 +9709,6 @@ def _liq_atr_thresholds(sym, is_high_vol):
         SCANNER_MIN_ATR_PCT_STOCK,
         SCANNER_MAX_ATR_PCT_STOCK_HV if is_high_vol else SCANNER_MAX_ATR_PCT_STOCK
     )
-
 def _compute_liquidity_atr(df):
     try:
         if df is None or len(df) < SCANNER_ATR_PERIOD: return None
@@ -10371,7 +9741,6 @@ def _compute_liquidity_atr(df):
         }
     except Exception:
         return None
-
 def _stage1_scan(universe):
     s1 = _bridge_diag['stage1']
     candidates = []
@@ -10447,7 +9816,6 @@ def _stage1_scan(universe):
           f"fail={s1['fetch_failed_this_cycle']} liq={s1['passed_liquidity']} "
           f"atr={s1['passed_atr']} cand={s1['candidates_count']} | VIX={vix} hv={hv}")
     return candidates
-
 def _stage2_filter(candidates):
     s2 = _bridge_diag['stage2']
     s2['received'] = len(candidates)
@@ -10517,7 +9885,6 @@ def _stage2_filter(candidates):
                     _record_stage2_rejected(sym, why_c)
                     s2['rejected'].append({'sym': sym, 'reason': why_c})
                     continue
-
             sp_ok, sp_pct, sp_why = _check_sip_spread(sym)
             if not sp_ok:
                 _record_stage2_rejected(sym, sp_why)
@@ -10525,9 +9892,7 @@ def _stage2_filter(candidates):
                 continue
             if sp_pct is not None:
                 s2['spreads'][sym] = sp_pct
-
             rank_info = _compute_smart_rank(sym, c['df'], ind=ind, metrics=metrics, spread_pct=sp_pct)
-
             with _state_lock:
                 _daily_state['stage2_done'].add(sym)
                 _daily_state['stage2_passed'].add(sym)
@@ -10557,7 +9922,6 @@ def _stage2_filter(candidates):
     _save_daily_state()
     print(f"   [S2] received={s2['received']} hot_passed={len(s2['passed'])} rejected={len(s2['rejected'])}")
     return passed
-
 def _stage3_watchlist(stage2_passed):
     s3 = _bridge_diag['stage3']
     for p in stage2_passed:
@@ -10581,7 +9945,6 @@ def _stage3_watchlist(stage2_passed):
             print(f"   ⚠️ stage3 {sym}: {e}")
             _record_stage3_gap(sym, f"exception: {str(e)[:100]}")
     print(f"   [S3] watchlist_added={len(s3['watchlist_added'])} bounce_registered={len(s3['bounce_registered'])}")
-
 def _stage4_check_open_trades():
     s4 = _bridge_diag['stage4']
     with _trades_lock:
@@ -10600,29 +9963,24 @@ def _stage4_check_open_trades():
     s4['concentration'] = dict(concentration)
     s4['concentration_syms'] = {k: sorted(v) for k, v in conc_syms.items()}
     print(f"   [S4] open={s4['open_trades']} sectors={dict(concentration)}")
-
 _REP_SEP = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-NEW_TAG = "🆕"
-OLD_TAG = "📌"
+NEW_TAG = ""
+OLD_TAG = ""
 _PERMANENT_SKIP_REASONS = ('in_watchlist', 'open_trade', 'blacklisted', 'in_s2_permanent_monitor', 'user_rejected_via_telegram')
-
 def _prep_badge(pstate):
     return {
         'CONFLUENCE_READY': "✅ جاهز للدخول (اكتملت الإشارتان)",
-        'WAIT_ALGO':        "🔶 تحضير: ظهرت SATS BUY  بانتظار قلبة AlgoAlpha",
-        'UPTREND_ONLY':     "📌 ترند صاعد عام",
+        'WAIT_ALGO':        " تحضير: ظهرت SATS BUY  بانتظار قلبة AlgoAlpha",
+        'UPTREND_ONLY':     " ترند صاعد عام",
     }.get(str(pstate or ''), "⏳ قيد المتابعة")
-
 def _sym_prep_state(ds, sym):
     w = watchlist.get(sym)
     if w and w.get('superatr') and hasattr(w['superatr'], 'prep_state'):
         return w['superatr'].prep_state()
     m = (ds.get('monitor_meta') or {}).get(sym) or {}
     return m.get('prep_state') or ('CONFLUENCE_READY' if sym in (ds.get('stage3_bounce_details') or {}) else 'UPTREND_ONLY')
-
 def _h(x):
     return _html.escape(str(x if x is not None else ''), quote=False)
-
 def _to_et(v):
     try:
         if v is None or v == '': return None
@@ -10632,12 +9990,10 @@ def _to_et(v):
         return d.astimezone(ET)
     except Exception:
         return None
-
 def _fmt_t(v, with_date=False):
     d = _to_et(v)
     if not d: return ''
     return d.strftime('%m-%d %H:%M:%S' if with_date else '%H:%M:%S')
-
 def _fmt_ago(sec):
     try: sec = max(0, int(sec))
     except Exception: return ''
@@ -10650,18 +10006,15 @@ def _fmt_ago(sec):
     d, rem = divmod(sec, 86400)
     h = rem // 3600
     return f"{d} يوم" + (f" و{h} ساعة" if h else "")
-
 def _num(v, nd=4, default=''):
     try: return f"{float(v):.{nd}f}"
     except Exception: return default
-
 def _nz(v, nd=4):
     try:
         f = float(v)
         return '' if f == 0 else f"{f:.{nd}f}"
     except Exception:
         return ''
-
 def _qty(v):
     try:
         f = float(v)
@@ -10669,23 +10022,18 @@ def _qty(v):
         return f"{f:.6f}".rstrip('0').rstrip('.')
     except Exception:
         return ''
-
 def _ts_of(v):
     d = _to_et(v)
     return d.timestamp() if d else None
-
 def _is_new(v, bd):
     cs = (bd or {}).get('cycle_started_ts')
     t = _ts_of(v)
     return bool(cs and t is not None and t >= cs)
-
 def _tag(v, bd):
     return NEW_TAG if _is_new(v, bd) else OLD_TAG
-
 def _age_txt(v):
     t = _ts_of(v)
     return f"منذ {_fmt_ago(time.time() - t)}" if t else ""
-
 def _kv(*pairs, sep=" | "):
     out = []
     for label, val in pairs:
@@ -10696,30 +10044,24 @@ def _kv(*pairs, sep=" | "):
             pass
         out.append(f"{label} {val}")
     return sep.join(out)
-
 def _names(it):
     return ", ".join(_h(x) for x in it)
-
 def _reason_group(r):
     s = str(r).split(' ➜')[0].strip()
     for sep in (':', '<', '>', '=', '%', '('):
         s = s.split(sep)[0]
     return s.strip()[:60] or '?'
-
 def _group_counts(reasons):
     c = Counter(_reason_group(r) for r in reasons)
     return ", ".join(f"{_h(k)}={v}" for k, v in c.most_common())
-
 def _group_by_reason(mapping):
     g = defaultdict(list)
     for s, r in sorted(mapping.items()):
         g[str(r)].append(s)
     return sorted(g.items(), key=lambda kv: (-len(kv[1]), kv[0]))
-
 def _snap_state():
     with _state_lock:
         return copy.deepcopy(_daily_state)
-
 def _snap_bridge():
     last = None
     for _ in range(4):
@@ -10728,24 +10070,19 @@ def _snap_bridge():
             last = e
             time.sleep(0.05)
     raise last
-
 def _perm_pool(ds):
     return (set(ds['stage2_passed']) | set(ds['stage3_watchlist']) | set(list(watchlist.keys()))) - set(list(open_trades.keys()))
-
 def _pool_since(ds, s):
     m = (ds.get('monitor_meta') or {}).get(s) or {}
     return m.get('since') or ds.get('stage3_watchlist_added_at', {}).get(s)
-
 def _s1_passed_syms(ds):
     meta = ds.get('stage1_meta', {})
     out = {s for s, m in meta.items() if m.get('outcome') == 'passed'}
     out |= set(ds.get('stage2_received', []))
     return out
-
 def _s1_exhausted(ds):
     return {s: m.get('outcome', '') for s, m in ds.get('stage1_meta', {}).items()
             if str(m.get('outcome', '')).startswith('failed_max_retries')}
-
 def _stale_line(ds):
     try:
         now = datetime.now(ET)
@@ -10764,7 +10101,6 @@ def _stale_line(ds):
         return f" آخر جلسة مكتملة: أسهم <b>{exp_s}</b> | الآن {now.strftime('%H:%M:%S')} ET{tail}"
     except Exception as e:
         return f"⚠️ stale diag: {_h(e)}"
-
 def _prev_cycle_line(bd):
     pc = bd.get('prev_cycle')
     if pc:
@@ -10791,7 +10127,6 @@ def _prev_cycle_line(bd):
             f"   ↳ {det or 'لا نشاط يُذكر'}"
         ]
     return [" السابقة: لا توجد (أول دورة ولا سجل سابق)"]
-
 def _cap_txt():
     return str(MAX_OPEN_TRADES) if (MAX_OPEN_TRADES and MAX_OPEN_TRADES > 0) else "∞"
 def _rep_header(ds, bd):
@@ -10822,18 +10157,16 @@ def _rep_header(ds, bd):
     pool = _perm_pool(ds)
     act_bounce = [s for s in ds.get('stage3_bounce_details', {}) if s in ds['stage3_watchlist']]
     now_line = _kv(
-        ("🔥 مرشحون ساخنون", len(pool)), (" watchlist", len(ds['stage3_watchlist'])),
+        (" مرشحون ساخنون", len(pool)), (" watchlist", len(ds['stage3_watchlist'])),
         (" إشارات مكتملة", len(act_bounce)), (" صفقات مفتوحة", f"{len(open_trades)}/{_cap_txt()}"),
         (" مفحوص (S1)", len(ds['stage1_done']))
     )
     L.append(f" <b>الحالة الآن</b>: {now_line or 'لا مرشحين ساخنين حالياً'}")
-    L.append(f" الوسوم: {NEW_TAG} = جديد | {OLD_TAG} = قديم | 🔥 = تحضير الساخنين فقط (مطابق لـ Pine)")
+    L.append(f" الوسوم: {NEW_TAG} = جديد | {OLD_TAG} = قديم |  = تحضير الساخنين فقط (مطابق لـ Pine)")
     L.append(_REP_SEP)
     return L
-
 def _cnt_lines(counter, indent="      "):
     return [f"{indent} {_h(k)}: <b>{v}</b>" for k, v in counter.most_common()]
-
 def _rep_stage1(ds, bd):
     s1 = bd.get('stage1', {})
     meta = ds.get('stage1_meta', {})
@@ -10843,11 +10176,11 @@ def _rep_stage1(ds, bd):
     excluded = {s: m for s, m in meta.items()
                 if s not in passed_all and s not in exhausted and not str(m.get('outcome', '')).startswith('failed')}
     n_failed = len(ds['stage1_failed']) + len(exhausted)
-    L = ["\n🔍 <b>[S1] الفحص الأولي</b>  <i>أرقام فقط</i>"]
-    L.append("   📊 " + (_kv(
+    L = ["\n <b>[S1] الفحص الأولي</b>  <i>أرقام فقط</i>"]
+    L.append("    " + (_kv(
         ("الكون", s1.get('universe_total')), ("مفحوص اليوم", len(ds['stage1_done'])),
-        ("✅ ناجح", len(passed_all)), ("🔥 في التحضير", len(pool)),
-        ("🚫 مستبعد", len(excluded) if not REPORT_HIDE_REJECTED else None),
+        ("✅ ناجح", len(passed_all)), (" في التحضير", len(pool)),
+        (" مستبعد", len(excluded) if not REPORT_HIDE_REJECTED else None),
         ("❌ فاشل", n_failed if not REPORT_HIDE_REJECTED else None)
     ) or "لا بيانات"))
     L.append(f"┌ <b>{NEW_TAG} هذه الدورة</b>")
@@ -10857,14 +10190,14 @@ def _rep_stage1(ds, bd):
     new_excl = {s: r for s, r in skipped.items() if s not in ledger_skips}
     cand_n = s1.get('candidates_count') or 0
     funnel = _kv(
-        ("🔎 فُحص جديد", s1.get('new_this_cycle')), ("جلب ناجح", s1.get('fetch_succeeded')),
+        (" فُحص جديد", s1.get('new_this_cycle')), ("جلب ناجح", s1.get('fetch_succeeded')),
         ("مرّ السيولة", s1.get('passed_liquidity')), ("مرّ ATR", s1.get('passed_atr'))
     )
     if funnel: L.append("   " + funnel)
     if cand_n: L.append(f"   ✅ <b>الباقي من الفلتر ➜ يدخل S2: {cand_n}</b>")
     elif funnel: L.append("   ⚪ لا رموز جديدة باقية لتدخل S2 في هذه الدورة")
     if new_excl and not REPORT_HIDE_REJECTED:
-        L.append(f"   🚫 <b>استُبعد في هذه الدورة: {len(new_excl)}</b>  حسب السبب:")
+        L.append(f"    <b>استُبعد في هذه الدورة: {len(new_excl)}</b>  حسب السبب:")
         L.extend(_cnt_lines(Counter(_reason_group(r) for r in new_excl.values())))
     if ledger_skips and not REPORT_HIDE_REJECTED:
         perm_n = sum(1 for r in ledger_skips.values() if str(r) in _PERMANENT_SKIP_REASONS)
@@ -10874,22 +10207,21 @@ def _rep_stage1(ds, bd):
     vix = s1.get('vix')
     if vix is not None:
         hv = bool(s1.get('high_vol_regime'))
-        L.append(f"   🌡️ VIX {_num(vix, 1)} ➜ نظام {'مرتفع' if hv else 'عادي'}")
-    L.append("└ <b>📈 التراكمي</b>")
+        L.append(f"   ️ VIX {_num(vix, 1)} ➜ نظام {'مرتفع' if hv else 'عادي'}")
+    L.append("└ <b> التراكمي</b>")
     if passed_all:
         cur = sum(1 for s in passed_all if meta.get(s) and _is_new(meta[s].get('at'), bd))
         L.append(f"   ✅ ناجحون من S1: <b>{len(passed_all)}</b> ({NEW_TAG} {cur} | {OLD_TAG} {len(passed_all) - cur})")
     if excluded and not REPORT_HIDE_REJECTED:
-        L.append(f"   🚫 مستبعدون: <b>{len(excluded)}</b>")
+        L.append(f"    مستبعدون: <b>{len(excluded)}</b>")
     return L
-
 def _rep_stage2(ds, bd):
     s2 = bd.get('stage2', {})
     mon = bd.get('monitor', {}) or {}
     pool = sorted(_perm_pool(ds))
     new_p = [s for s in pool if _is_new(_pool_since(ds, s), bd)]
-    L = ["\n🔬 <b>[S2] فلترة المرشحين الساخنين + السبريد</b>"]
-    L.append(f"   🔥 قائمة التحضير الساخنة: <b>{len(pool)}</b>"
+    L = ["\n <b>[S2] فلترة المرشحين الساخنين + السبريد</b>"]
+    L.append(f"    قائمة التحضير الساخنة: <b>{len(pool)}</b>"
              + (f" ({NEW_TAG} {len(new_p)} | {OLD_TAG} {len(pool) - len(new_p)})" if pool else ""))
     L.append(f"┌ <b>{NEW_TAG} هذه الدورة</b>")
     blk = []
@@ -10898,7 +10230,7 @@ def _rep_stage2(ds, bd):
     rej_map = {r['sym']: r.get('reason', '') for r in s2.get('rejected', []) if isinstance(r, dict)}
     if recv:
         rej_txt = "" if REPORT_HIDE_REJECTED else f" | ❌ رُفض <b>{len(rej_map)}</b>"
-        blk.append(f"   🔎 وارد من S1: <b>{len(recv)}</b> ➜ ✅ مرشح ساخن <b>{len(passed_map)}</b> (يدخلون S3){rej_txt}")
+        blk.append(f"    وارد من S1: <b>{len(recv)}</b> ➜ ✅ مرشح ساخن <b>{len(passed_map)}</b> (يدخلون S3){rej_txt}")
         if passed_map:
             blk.append(f"   ✅ <b>عبر S2 ➜ يدخل S3 ({len(passed_map)})</b>:")
             for sym in recv:
@@ -10915,14 +10247,14 @@ def _rep_stage2(ds, bd):
                 blk.append(f"      ❌ <b>{_h(sym)}</b>  {_h(rej_map[sym])}")
     if mon.get('total'):
         det = _kv(
-            ("🔥 نشط", mon.get('still_up')),
+            (" نشط", mon.get('still_up')),
             ("(فُحص الآن", f"{mon.get('fresh_checked')})" if mon.get('fresh_checked') else None),
             ("⌛ انتهى التحضير", len(mon.get('reversed', []))),
             ("⚠️ تعذّر", len(mon.get('unverified', {}))),
             ("⬆️ رُقّي", len(mon.get('promoted', []))),
             ("♻️ استُعيد", len(mon.get('restored', [])))
         )
-        blk.append(f"   🔎 فحص المرشحين ({mon['total']} رمز): {det or 'لا شيء'}")
+        blk.append(f"    فحص المرشحين ({mon['total']} رمز): {det or 'لا شيء'}")
         for r in mon.get('reversed', []):
             blk.append(f"      ⌛ {_h(r.get('sym'))}  {_h(r.get('reason'))} ({_fmt_t(r.get('ts'))})")
         for s in mon.get('promoted', []): blk.append(f"      ⬆️ {_h(s)}  رُقّي إلى S3")
@@ -10931,12 +10263,11 @@ def _rep_stage2(ds, bd):
     if not REPORT_HIDE_REJECTED:
         rj = {s: r for s, r in ds.get('stage2_rejected', {}).items() if s not in pool}
         if rj:
-            L.append("└ <b>📈 التراكمي</b>")
+            L.append("└ <b> التراكمي</b>")
             L.append(f"   ❌ مرفوضون حالياً ({len(rj)}):")
             for reason, nm in _group_by_reason(rj):
                 L.append(f"      ❌ {_h(reason)} ({len(nm)}): {_names(nm)}")
     return L
-
 def _rep_stage3(ds, bd):
     s3 = bd.get('stage3', {})
     s2 = bd.get('stage2', {})
@@ -10946,8 +10277,8 @@ def _rep_stage3(ds, bd):
     new_w = [s for s in wl if _is_new(wl_added.get(s), bd)]
     old_w = [s for s in wl if s not in new_w]
     act_b = {s: d for s, d in ds.get('stage3_bounce_details', {}).items() if s in ds['stage3_watchlist']}
-    L = ["\n🔭 <b>[S3] التحضير والمرشحون الساخنون (Watchlist)</b>"]
-    if wl: head = f"🔥 نشطة <b>{len(wl)}</b> ({NEW_TAG} {len(new_w)} | {OLD_TAG} {len(old_w)})"
+    L = ["\n <b>[S3] التحضير والمرشحون الساخنون (Watchlist)</b>"]
+    if wl: head = f" نشطة <b>{len(wl)}</b> ({NEW_TAG} {len(new_w)} | {OLD_TAG} {len(old_w)})"
     else: head = "لا مرشحين ساخنين حالياً"
     if act_b: head += f" | ✅ جاهز للدخول {len(act_b)}"
     L.append(f"   {head}")
@@ -10968,11 +10299,11 @@ def _rep_stage3(ds, bd):
         for sg in s3['signals_fired']:
             blk.append(f"      ⚡ {_h(sg['sym'])} @ {_nz(sg.get('price'))} ATR={_nz(sg.get('atr'))} ({_fmt_t(sg.get('ts'))})")
     if s3.get('removed') and not REPORT_HIDE_REJECTED:
-        blk.append(f"   🗑️ أُزيل ({len(s3['removed'])}):")
+        blk.append(f"   ️ أُزيل ({len(s3['removed'])}):")
         for r in s3['removed']:
-            blk.append(f"      🗑️ {_h(r.get('sym'))}  {_h(r.get('reason'))} ({_fmt_t(r.get('ts'))})")
+            blk.append(f"      ️ {_h(r.get('sym'))}  {_h(r.get('reason'))} ({_fmt_t(r.get('ts'))})")
     L.extend(blk if blk else ["   ℹ️ لا نشاط جديد في S3 هذه الدورة"])
-    L.append("└ <b>📈 المرشحون الآن (مصنّفون)</b>")
+    L.append("└ <b> المرشحون الآن (مصنّفون)</b>")
     if wl:
         groups = defaultdict(list)
         for s in wl: groups[_sym_prep_state(ds, s)].append(s)
@@ -10994,7 +10325,6 @@ def _rep_stage3(ds, bd):
             L.append(f"      {_tag(d.get('registered_at'), bd)} <b>{_h(s)}</b> | close={_nz(d.get('signal_close'))} | ATR={_nz(d.get('signal_atr'))} | "
                      f"{_h(d.get('signal_bar_date') or '')} | {flags}")
     return L
-
 def _mode_of(t):
     pm = t.get('profit_mode') or ''
     pm_tag = f" [{pm}]" if pm else ""
@@ -11004,7 +10334,6 @@ def _mode_of(t):
     if t.get('trailing_active'): return f" Trailing{pm_tag}"
     if t.get('breakeven_active'): return f"⚖️ Breakeven{pm_tag}"
     return f"Hold{pm_tag}"
-
 def _rep_stage4(ds, bd):
     s4 = bd.get('stage4', {})
     ex = ds.get('stage4_executed', [])
@@ -11012,7 +10341,7 @@ def _rep_stage4(ds, bd):
     tmp = ds.get('stage4_temporary', [])
     with _trades_lock:
         ot = list(open_trades.items())
-    L = ["\n💼 <b>[S4] المحفظة والتنفيذ</b>"]
+    L = ["\n <b>[S4] المحفظة والتنفيذ</b>"]
     L.append("   " + (_kv(
         (" مفتوحة الآن", f"{len(ot)}/{_cap_txt()}"), ("✅ نُفذ اليوم", len(ex)),
         ("❌ رُفض اليوم", len(rj) if not REPORT_HIDE_REJECTED else None),
@@ -11079,7 +10408,7 @@ def _rep_stage4(ds, bd):
                          + (f"فُتحت {_fmt_t(opened, True)} ({_age_txt(opened)})" if known else "وقت الفتح: غير معروف")
                          + (f" | {src}" if src else ""))
                 _o = t.get('origin') or {}
-                if _o: L.append(f"          🔎 المسار: {_h(_lineage_line(_o))}")
+                if _o: L.append(f"           المسار: {_h(_lineage_line(_o))}")
                 else: L.append("          ⚠️ بلا مسار S1➜S2➜S3 موثّق  الصفقة ليست من هذا الإصدار (مزامنة من Alpaca أو فتح يدوي/إصدار أقدم)")
                 if atr <= 0:
                     L.append("         ⚠️ ATR غير متاح  حمايات الخروج (Trailing/Breakeven/Profit-Lock/Rule2) معطّلة لهذه الصفقة")
@@ -11088,11 +10417,10 @@ def _rep_stage4(ds, bd):
         conc = defaultdict(list)
         for sym, _t in ot:
             conc[_t.get('sector') or _resolve_unified_sector(sym)].append(sym)
-        L.append("    📊 توزيع القطاعات المفتوحة: " + " | ".join(f"{_h(k)}={len(v)}" for k, v in sorted(conc.items())))
+        L.append("     توزيع القطاعات المفتوحة: " + " | ".join(f"{_h(k)}={len(v)}" for k, v in sorted(conc.items())))
     else:
         L.append("    لا صفقات مفتوحة")
     return L
-
 def build_scanner_reports():
     try:
         ds = _snap_state()
@@ -11113,7 +10441,6 @@ def build_scanner_reports():
         text = "\n".join(lines).strip("\n")
         msgs.append((banner + "\n" if banner else "") + text)
     return msgs
-
 def build_scanner_report():
     return "\n\n".join(build_scanner_reports())
 # ==============================================================================
@@ -11122,7 +10449,6 @@ def build_scanner_report():
 _assets_cache = {'ts': 0, 'syms': [], 'etf': []}
 _ETF_NAME_WORDS = (" ETF", "ETF ", " FUND", " TRUST", "ISHARES", "SPDR", "VANGUARD", "INVESCO", "PROSHARES", " ETN")
 _tg_last_cand_sig = None
-
 def _load_tradable_assets():
     c = _assets_cache
     if c['syms'] and time.time() - c['ts'] < DYNAMIC_ASSETS_TTL_SEC:
@@ -11153,18 +10479,17 @@ def _load_tradable_assets():
                     json.dump({'ts': c['ts'], 'syms': c['syms'], 'etf': c['etf']}, f)
             except Exception:
                 pass
-            print(f"   🌐 Alpaca assets: {len(c['syms'])} رمز قابل للتداول ({len(c['etf'])} ETF بحسب الاسم)")
+            print(f"    Alpaca assets: {len(c['syms'])} رمز قابل للتداول ({len(c['etf'])} ETF بحسب الاسم)")
             return c['syms'], c['etf']
     except Exception as e:
         print(f"   ⚠️ جلب أصول Alpaca فشل: {str(e)[:100]}")
     try:
         with open(ASSETS_CACHE_FILE, 'r', encoding='utf-8') as f: d = json.load(f)
         c.update(ts=time.time() - DYNAMIC_ASSETS_TTL_SEC + 300, syms=d.get('syms', []), etf=d.get('etf', []))
-        if c['syms']: print(f"   🌐 Alpaca assets من النسخة المحفوظة: {len(c['syms'])}")
+        if c['syms']: print(f"    Alpaca assets من النسخة المحفوظة: {len(c['syms'])}")
     except Exception:
         pass
     return c['syms'], c['etf']
-
 def _static_universe():
     universe, seen = [], set()
     for s in BASE_WATCHLIST + COMMODITY_ETFS + CRYPTO_SYMBOLS:
@@ -11172,7 +10497,6 @@ def _static_universe():
         seen.add(s)
         universe.append(s)
     return universe
-
 def _build_universe(include_dynamic=True):
     universe = _static_universe()
     if not (include_dynamic and DYNAMIC_UNIVERSE_ENABLED): return universe
@@ -11202,7 +10526,6 @@ def _build_universe(include_dynamic=True):
         universe.append(s)
         added += 1
     return universe
-
 def _flush_tomorrow_candidates_telegram(added_syms, s1_new=0, in_rth=False):
     """تحديث عدّاد المرشحين على زر الرسالة المثبتة بصمت دون إرسال رسائل جديدة للقناة."""
     global _tg_last_cand_sig
@@ -11216,13 +10539,11 @@ def _flush_tomorrow_candidates_telegram(added_syms, s1_new=0, in_rth=False):
         seen.add(s)
         if s in watchlist and s not in open_trades and s not in user_rej:
             active_cands.append(s)
-
     sig = (bar_key, tuple(sorted(active_cands)))
     if sig == _tg_last_cand_sig:
         return
     _tg_last_cand_sig = sig
     notify_tomorrow_candidates(active_cands)
-
 def run_scanner_once():
     if not SCANNER_ENABLED: return
     _scanner_cycle_counter['n'] = _scanner_cycle_counter.get('n', 0) + 1
@@ -11257,17 +10578,14 @@ def run_scanner_once():
         report = build_scanner_report()
         if err: report += f"\n⚠️ انتهت الدورة بخطأ: {_h(err)}"
         print("\n" + _plain(report) + "\n")
-
         if TELEGRAM_SEND_SCANNER_REPORTS:
             for msg in build_scanner_reports():
                 send_telegram(msg)
-
         added_syms = [w['sym'] for w in (_bridge_diag.get('stage3') or {}).get('watchlist_added', []) if isinstance(w, dict)]
         s1_new = int((_bridge_diag.get('stage1') or {}).get('new_this_cycle') or 0)
         _flush_tomorrow_candidates_telegram(added_syms, s1_new, _is_regular_market_open())
     except Exception as e:
         print(f"   ⚠️ report/send: {e}")
-
 def start_scanner_scheduler(interval_sec=None):
     interval = interval_sec if interval_sec else SCANNER_INTERVAL_SEC
     def loop():
@@ -11283,11 +10601,10 @@ def start_scanner_scheduler(interval_sec=None):
             s1_new = (_bridge_diag.get('stage1') or {}).get('new_this_cycle', 0)
             time.sleep(SCANNER_OFFHOURS_INTERVAL_SEC if ((not in_rth) and s1_new > 0) else interval)
     threading.Thread(target=loop, daemon=True).start()
-    print(f"   📡 scanner scheduler started (RTH={interval}s | OffHours={SCANNER_OFFHOURS_INTERVAL_SEC}s)")
-
+    print(f"    scanner scheduler started (RTH={interval}s | OffHours={SCANNER_OFFHOURS_INTERVAL_SEC}s)")
 def main():
     print("=" * 50)
-    print(f"🚀 بدأ v019.29-dip-entry {MODE_TAG}")
+    print(f" بدأ v019.29-dip-entry {MODE_TAG}")
     print("=" * 50)
     init_db()
     _load_prev_cycle_from_db()
@@ -11319,9 +10636,8 @@ def main():
         while True:
             time.sleep(60)
     except KeyboardInterrupt:
-        print("\n🛑 إيقاف يدوي")
+        print("\n إيقاف يدوي")
         _save_daily_state()
-
 if __name__ == "__main__":
     if "--report" in sys.argv:
         init_db()
