@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-# v019.27-preclose-ai  فلتر الذكاء الاصطناعي الصباحي (مرة واحدة 9:00 ص ET) + مؤشر الأداء التفاعلي + تنويع القطاعات
+# v019.29-dip-entry  فلتر الذكاء الاصطناعي الصباحي (مرة واحدة 9:00 ص ET) + مؤشر الأداء التفاعلي + تنويع القطاعات
 # - اكتشاف تلقائي من المفتاح (PK تجريبي / AK حقيقي) + عزل تام لقاعدة البيانات وملف الحالة
 # - أسهم وصناديق ETFs أمريكية فقط (إيقاف الكريبتو تماماً) | مبلغ الصفقة $3.75 على 3 مراحل
 # - فلتر السبريد الحقيقي (SIP متأخر 16 دقيقة) في S2 + فحص السبريد اللحظي قبل الشراء (IEX + SIP متأخر)
 # - تنويع القطاعات بنظام الأدوار (Round-Robin): صفقة لكل قطاع ثم يلف بدون تقييد العدد الإجمالي
 # - فلتر الذكاء الاصطناعي الصباحي: يعمل مرة واحدة يومياً قبل الافتتاح بـ 30 دقيقة لتنظيم المرشحين + نقطة الدخول + الهدف الأول
 # - الإبقاء على نظام الحماية والمؤشرات الأصلي كما هو تماماً دون لمس
-# v019.27: الشراء على شمعة الإشارة (15:55 ET) بدل اليوم التالي | الذكاء الاصطناعي = رسالة واحدة فقط (15:30)
 #          فلتر لأقوى 12 مرشحاً جهّزهم البوت (ترتيب/حجب) | مؤشر قوة البوت (ربح موزون) + مطابقة Alpaca في تيليجرام
 #          الدخول(الإشارة)/الخروج/الوقف/جني الأرباح = نفس نسخة 14 دون تغيير
 # v019.28: سجل قرارات CSV + دخول احتياطي على الشمعة التالية (الطريقة القديمة) + رؤية تيليجرام موسّعة (تبويب 📜 السجل + أمر 4 + ملخص 16:05)
+# v019.29: حذف الشراء قبل الإغلاق (15:55) نهائياً | الدخول فقط على نزلة 0.5 ATR تحت سعر الإشارة وإلا إلغاء الساعة 15:55 ET
+#          (فحص غير معطِّل كل ثانيتين بدون while/sleep داخل الشراء) | وقف الكارثة 25% فقط | تعادل 1 ATR (+0.1) | تتبع 1 ATR
+#          قفل الأرباح 2% / 2.5% / 1% / أرضية 1% | الهدف الأول: 6% أو 2.5 ATR وبيع 50% | تتبع المرحلة 3 = 1 ATR
 # v019.27+gate: بوابة البيع الجزئي قبل S1/S2  تتحقق من fractionable من المنصة وحد 1$ للجزء والباقي، ولو الصفقة صغيرة = احتفاظ والأرضية تحمي (لا تغيير في باقي المنطق)
 
 # ==============================================================================
@@ -85,22 +87,13 @@ AI_FILTER_ENABLED       = _clean_env("AI_FILTER_ENABLED", "true").lower() in ("t
 AI_FILTER_HOUR_ET       = 9       # 9:00 صباحاً بتوقيت نيويورك (قبل الافتتاح بـ 30 دقيقة)
 AI_FILTER_MINUTE_ET     = 0
 AI_FILTER_MAX_CANDIDATES = 12     # أقوى 12 مرشحاً جاهزاً حسب ترتيب البوت (رسالة واحدة للذكاء)
-# ─── الشراء على شمعة الإشارة قبل الإغلاق (يلغي دخول اليوم التالي للأسهم/الصناديق) ───
-PRECLOSE_BUY_ENABLED     = False  # False = دخول على افتتاح الشمعة التالية (نسخة 14) | True = شراء 15:55 على شمعة الإشارة
-PRECLOSE_PREP_MINUTE     = 30     # 15:30 تجهيز أقوى المرشحين + رسالة الذكاء الاصطناعي الوحيدة
-PRECLOSE_WARM_MINUTE     = 46     # 15:46 فحص الأخبار/الأساسيات مسبقاً (لتسريع لحظة الشراء)
-PRECLOSE_BUY_MINUTE      = 55     # 15:55 التنفيذ (آخر 5 دقائق من شمعة الإشارة)
-PRECLOSE_LAST_MINUTE     = 59     # لا تنفيذ بعد 15:59
-PRECLOSE_PRICE_TOL_PCT   = 1.5    # أقصى فرق بين سعر yfinance وآخر سعر Alpaca (حماية من بيانات متأخرة)
-if PRECLOSE_BUY_ENABLED:
-    AI_FILTER_HOUR_ET, AI_FILTER_MINUTE_ET = 15, PRECLOSE_PREP_MINUTE
-# فلاتر جودة المرشح وقت الشراء (لا تغيّر قواعد الإشارة نفسها، وتُلغى كلها بـ False)
-PRECLOSE_EXTRA_FILTERS        = True
-PRECLOSE_REQUIRE_SMA50_UP     = True   # السعر فوق SMA50 وSMA50 صاعد (منع الدخول ضد الاتجاه العام)
-PRECLOSE_MAX_DAY_GAIN_PCT     = 3.0    # منع المطاردة: أقصى صعود لليوم قبل الشراء
-PRECLOSE_MIN_DIST_HIGH20_PCT  = 2.0    # أقل بُعد للسعر الحالي عن قمة 20 يوماً (شراء بعد تهدئة لا عند القمة)
-PRECLOSE_MIN_RVOL             = 1.2    # حجم اليوم مقابل متوسط 20 يوماً
-PRECLOSE_MAX_RANGE_POS        = 0.80   # السعر لا يكون في أعلى 20% من مدى اليوم (منخفض→مرتفع) وقت الشراء
+# ─── الدخول على النزلة: الشراء فقط لو السعر نزل نص شمعة (0.5 ATR) تحت سعر الإشارة ───
+# (تم حذف مسار الشراء قبل الإغلاق 15:55 بالكامل)
+DIP_ENTRY_ENABLED       = True
+DIP_ENTRY_ATR_FRAC      = 0.5     # سعر الدخول المطلوب = سعر الإشارة - 0.5 × ATR (نص شمعة)
+DIP_ENTRY_DEADLINE_HOUR = 15      # آخر موعد لانتظار النزلة 15:55 بتوقيت نيويورك ثم تُلغى الصفقة
+DIP_ENTRY_DEADLINE_MIN  = 55
+DIP_ENTRY_POLL_SEC      = 2.0     # فحص السعر كل ثانيتين طول فترة انتظار النزلة
 # ─── تقرير المرشحين التفصيلي في رسالة تيليجرام الصباحية (عرض فقط: لا يغيّر أي قرار دخول/خروج/ترتيب) ───
 CANDIDATE_REPORT_ENABLED = True   # False = الرجوع لشكل الرسالة القديم المختصر
 TG_MSG_LIMIT             = 3800   # أقصى طول للرسالة الواحدة قبل التقسيم التلقائي (حد تيليجرام 4096)
@@ -185,21 +178,21 @@ SCANNER_ATR_PERIOD = 30
 TREND_ATR_PERIOD = TRADE_ATR_PERIOD
 TP_ATR_MULT = 1.5
 RULE2_ATR_MULT = 3.0
-SAFETY_ATR_MULT = 5.0
+SAFETY_ATR_MULT = 100.0          # إلغاء الوقف الصغير تماماً (الحماية الوحيدة = وقف الكارثة 25%)
 TIME_STOP_DAYS = 30
 TIME_STOP_ENABLED = False   # ملغي: لا بيع عند 30 يوماً  الخروج بوقف -25% وباقي قواعد الخروج كما هي
-TRAILING_ATR_MULT = 2.0
+TRAILING_ATR_MULT = 1.0          # التتبع بمسافة 1 ATR (يطلع بس ومينزلش)
 NEWS_BUNDLE_MAX_ITEMS = 12
 SIGNAL_CARD_ENABLED = True
 FUNDAMENTAL_ENABLED = True
 FUNDAMENTAL_CACHE_TTL = 3 * 60 * 60
 FUNDAMENTAL_CACHE = {}
 GRACE_PERIOD_BARS = 15
-BREAKEVEN_TRIGGER_ATR = 1.5
-BREAKEVEN_SL_OFFSET_ATR = 0.5
+BREAKEVEN_TRIGGER_ATR = 1.0      # يرفع الوقف لسعر الدخول لما السهم يطلع 1 ATR
+BREAKEVEN_SL_OFFSET_ATR = 0.1    # فوق الدخول شوية عشان يضمن ربح بسيط
 CATASTROPHIC_ATR_MULT = 8.0
 WICK_BUFFER_ATR = 0.3
-HARD_STOP_PCT = 0.25
+HARD_STOP_PCT = 0.25             # الكارثة 25% فقط هي الحماية الوحيدة في حالة النزول
 HARD_STOP_GAP_GUARD = True
 
 # ─── إعدادات تنويع القطاعات ومؤشر الأداء المثبت ───
@@ -305,10 +298,10 @@ SATS_MIN_RISK_TICKS   = 2
 
 # ─── إعدادات نظام الأرباح الثلاثي (3 أوضاع × 3 مراحل) ───
 PROFIT_LOCK_ENABLED = True
-PROFIT_LOCK_HALF_SELL_PCT = 4.0
-PROFIT_LOCK_TRAIL_START = 4.5
-PROFIT_LOCK_TRAIL_GAP_PCT = 1.0
-PROFIT_LOCK_TRAIL_FLOOR = 4.0
+PROFIT_LOCK_HALF_SELL_PCT = 2.0    # يبيع النص فوراً لو كسب 2%
+PROFIT_LOCK_TRAIL_START = 2.5      # يبدأ التتبع لو كسب 2.5%
+PROFIT_LOCK_TRAIL_GAP_PCT = 1.0    # مسافة التتبع 1%
+PROFIT_LOCK_TRAIL_FLOOR = 1.0      # أرضية الربح 1% (يخرج كسبان مهما حصل)
 
 PROFIT_MODE_VIX_CALM = 22.0
 PROFIT_MODE_VIX_STRESS = 28.0
@@ -328,27 +321,27 @@ PROFIT_MODES = {
         'label': 'وضع الموجة',
         'act_min_pct': 2.5,    'act_atr_mult': 1.2,
         'act_floor_min': 0.4,  'act_floor_atr': 0.2,
-        's1_min_pct': 8.0,     's1_atr_mult': 3.0,   's1_sell_frac': 0.25,
+        's1_min_pct': 6.0,     's1_atr_mult': 2.5,   's1_sell_frac': 0.50,
         's1_floor_min': 4.5,   's1_floor_atr': 1.5,
         's2_min_pct': 14.0,    's2_atr_mult': 5.0,   's2_sell_frac': 0.35,
         's2_floor_min': 9.0,   's2_floor_atr': 3.0,
-        's3_trail_atr': 2.0,   's3_hard_cap_pct': None, 's3_hard_cap_atr': 0.0,
+        's3_trail_atr': 1.0,   's3_hard_cap_pct': None, 's3_hard_cap_atr': 0.0,
     },
     'BALANCED': {
         'label': 'المتوازن',
         'act_min_pct': 2.5,    'act_atr_mult': 1.2,
         'act_floor_min': 0.4,  'act_floor_atr': 0.2,
-        's1_min_pct': 6.0,     's1_atr_mult': 2.2,   's1_sell_frac': 0.40,
+        's1_min_pct': 6.0,     's1_atr_mult': 2.5,   's1_sell_frac': 0.50,
         's1_floor_min': 4.0,   's1_floor_atr': 1.25,
         's2_min_pct': 9.0,     's2_atr_mult': 3.2,   's2_sell_frac': 0.35,
         's2_floor_min': 6.0,   's2_floor_atr': 2.0,
-        's3_trail_atr': 1.25,  's3_hard_cap_pct': 12.0, 's3_hard_cap_atr': 4.5,
+        's3_trail_atr': 1.0,   's3_hard_cap_pct': 12.0, 's3_hard_cap_atr': 4.5,
     },
     'DEFENSIVE': {
         'label': 'درع الفجوات',
         'act_min_pct': 2.0,    'act_atr_mult': 1.0,
         'act_floor_min': 0.3,  'act_floor_atr': 0.15,
-        's1_min_pct': 5.5,     's1_atr_mult': 1.8,   's1_sell_frac': 0.50,
+        's1_min_pct': 6.0,     's1_atr_mult': 2.5,   's1_sell_frac': 0.50,
         's1_floor_min': 3.5,   's1_floor_atr': 1.0,
         's2_min_pct': 8.0,     's2_atr_mult': 2.6,   's2_sell_frac': 0.25,
         's2_floor_min': 5.5,   's2_floor_atr': 1.75,
@@ -639,7 +632,7 @@ _trades_lock = threading.RLock()
 _missing_pos_strikes = {}
 
 _ai_on = bool(AI_FILTER_ENABLED and GEMINI_API_KEY)
-print(f"✅ Config v019.27-preclose-ai {MODE_TAG} | ${NOTIONAL_PER_TRADE}/trade | {len(ACTIVE_WATCHLIST)} أصل + {len(COMMODITY_ETFS)} ETF | CRYPTO=OFF | Matplotlib={'OK' if MATPLOTLIB_OK else 'MISSING'}")
+print(f"✅ Config v019.29-dip-entry {MODE_TAG} | ${NOTIONAL_PER_TRADE}/trade | {len(ACTIVE_WATCHLIST)} أصل + {len(COMMODITY_ETFS)} ETF | CRYPTO=OFF | Matplotlib={'OK' if MATPLOTLIB_OK else 'MISSING'}")
 print(f"   DB={DB_NAME} | STATE={STATE_FILE} | SPREAD_S2<={SPREAD_MAX_PCT}% | SPREAD_ENTRY<={ENTRY_SPREAD_MAX_PCT}% | BAR_CLOSE={BAR_CLOSE_HOUR_ET:02d}:{BAR_CLOSE_MINUTE_ET:02d} ET")
 print(f"   AI Morning Filter: {'مفعّل (' + GEMINI_MODEL + f' @ {AI_FILTER_HOUR_ET:02d}:{AI_FILTER_MINUTE_ET:02d} ET)' if _ai_on else '⚠️ معطّل (أضف GEMINI_API_KEY في .env)'}")
 print(f"   Telegram: {'مفعّل (لوحة مؤشر الأداء التفاعلية المثبتة + أمر 1/2/3)' if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID else '⚠️ معطّل'}")
@@ -5578,7 +5571,6 @@ def _gather_ai_candidate_brief(sym):
         'news_vote': bundle.get('vote', 'NEUTRAL'),
         'news_headlines': headlines,
     }
-    brief.update(_preclose_info.get(sym) or {})
     brief['levels_context'] = _levels_context(sym, pre_px if (pre_px and pre_px > 0) else last_close)
     return brief
 def _ai_trade_history():
@@ -5603,14 +5595,11 @@ def _ai_trade_history():
     return out
 
 def _build_ai_morning_prompt(briefs, vix_val=None, qqq_trend=0):
-    # صياغة التوقيت حسب وضع الدخول (تتغير تلقائياً مع PRECLOSE_BUY_ENABLED)
-    if PRECLOSE_BUY_ENABLED:
-        _AI_TIMING_A = "about 15:30 ET"
-        _AI_TIMING_B = "Approved orders are placed at 15:55 ET on the signal candle, so nothing you rank will be bought tomorrow morning."
-    else:
-        _AI_TIMING_A = "about 09:00 ET, 30 minutes before the US open"
-        _AI_TIMING_B = ("Approved orders are placed at the NEXT market open (09:30 ET) at the earliest. "
-                        "APPROVE = normal open entry; DIP_ONLY = the bot waits for a pullback to max_entry_price.")
+    _AI_TIMING_A = "about 09:00 ET, 30 minutes before the US open"
+    _AI_TIMING_B = ("Approved orders are placed during the NEXT session only after the price dips "
+                    f"{DIP_ENTRY_ATR_FRAC} ATR below the signal close; if that dip does not happen before "
+                    f"{DIP_ENTRY_DEADLINE_HOUR}:{DIP_ENTRY_DEADLINE_MIN:02d} ET the trade is cancelled. "
+                    "APPROVE = normal dip entry; DIP_ONLY = the bot also waits for max_entry_price.")
     market_ctx = {
         'date_et': datetime.now(ET).strftime('%Y-%m-%d %H:%M ET'),
         'vix': vix_val,
@@ -7930,6 +7919,47 @@ def _preopen_warmup_one(sym, w):
         except Exception: pass
     w['_preopen_done_for'] = today_s
 
+def _dip_deadline_passed(now_et):
+    return (now_et.hour, now_et.minute) >= (DIP_ENTRY_DEADLINE_HOUR, DIP_ENTRY_DEADLINE_MIN)
+
+def _dip_entry_gate(sym, w, sa, bw, price, now_et, sig_close):
+    """فحص غير معطِّل (بدون while/sleep): يُستدعى في كل دورة مراقبة.
+    WAIT = السعر لسه ما نزلش لنص الشمعة | GO = لمس السعر المطلوب → شراء فوراً | EXPIRED = عدّى 15:55 أو يوم جديد → إلغاء."""
+    holder = bw if bw is not None else w
+    today_s = str(now_et.date())
+    if not holder.get('dip_wait_day'):
+        holder['dip_wait_day'] = today_s
+    # الانتظار ليوم واحد فقط: لو الجلسة اتقفلت (16:00 أو إغلاق مبكر) واتفتح يوم جديد → إلغاء
+    if holder.get('dip_wait_day') != today_s:
+        return 'EXPIRED', f"dip_not_reached_session_ended({holder.get('dip_wait_day')})"
+    if _dip_deadline_passed(now_et):
+        print(f"   ❌ لم ينزل {sym} لنص الشمعة حتى {DIP_ENTRY_DEADLINE_HOUR}:{DIP_ENTRY_DEADLINE_MIN:02d} ET. إلغاء الصفقة وعدم الدخول.")
+        return 'EXPIRED', f"dip_not_reached_by_{DIP_ENTRY_DEADLINE_HOUR}:{DIP_ENTRY_DEADLINE_MIN:02d}"
+    atr_sig = float((bw or {}).get('signal_atr') or getattr(sa, 'pending_atr', 0) or w.get('atr') or 0)
+    if sig_close <= 0 or atr_sig <= 0:
+        return 'WAIT', "dip_no_reference(signal_price/ATR)"
+    target = round(sig_close - DIP_ENTRY_ATR_FRAC * atr_sig, 4)
+    if not holder.get('_dip_target_logged'):
+        holder['_dip_target_logged'] = True
+        print(f"   ⏳ مراقبة {sym}: في انتظار النزول إلى {target:.4f} (نص شمعة) للدخول...")
+    if price > target:
+        return 'WAIT', f"dip_wait({price:.4f}>{target:.4f})"
+    print(f"   💥 السعر لمس {price:.4f} (نص شمعة ≤ {target:.4f}). جاري الشراء فوراً!")
+    return 'GO', f"dip_reached({price:.4f}<={target:.4f})"
+
+def _any_dip_waiting():
+    """هل فيه سهم مستني النزلة دلوقتي؟ (لتسريع دورة المراقبة لكل ثانيتين)"""
+    if not DIP_ENTRY_ENABLED:
+        return False
+    try:
+        for sym, w in list(watchlist.items()):
+            sa = w.get('superatr')
+            if sa is not None and getattr(sa, 'confluence_entry_ready', False) and not w.get('is_crypto'):
+                return True
+    except Exception:
+        pass
+    return False
+
 def _smooth_entry_gate(sym, w, sa, price, now_et):
     if not ENTRY_SMOOTH_GUARD_ENABLED:
         return 'GO', 'disabled'
@@ -7948,7 +7978,7 @@ def _smooth_entry_gate(sym, w, sa, price, now_et):
             bw['today_open'] = float(price) if min_open <= 2 else _fetch_today_open_once(sym, price)
         t_open = float((bw or {}).get('today_open') or price)
 
-        if min_open > ENTRY_CUTOFF_MINUTES:
+        if (not DIP_ENTRY_ENABLED) and min_open > ENTRY_CUTOFF_MINUTES:
             return 'EXPIRED', f"missed_entry_cutoff({min_open}m>{ENTRY_CUTOFF_MINUTES}m)"
 
         # تطبيق قرار الذكاء الاصطناعي الصباحي (استبعاد أو انتظار تصحيح عند سعر معين)
@@ -7960,6 +7990,10 @@ def _smooth_entry_gate(sym, w, sa, price, now_et):
                 mx = float(ai_entry.get('max_entry_price') or 0)
                 if mx > 0 and price > mx:
                     return 'WAIT', f"ai_dip_wait({price:.4f}>{mx:.4f})"
+
+        # ─── الدخول على النزلة: سعر الإشارة - 0.5 ATR | آخر موعد 15:55 ET وإلا تُلغى الصفقة ───
+        if DIP_ENTRY_ENABLED:
+            return _dip_entry_gate(sym, w, sa, bw, price, now_et, sig_close)
 
         if min_open <= ENTRY_FAST_OPEN_MINUTES:
             max_p = sig_close * (1.0 + ENTRY_FAST_OPEN_MAX_GAP_PCT) if sig_close > 0 else 0.0
@@ -7991,9 +8025,6 @@ def _smooth_entry_gate(sym, w, sa, price, now_et):
         return 'GO', 'ok_crypto_at_or_below'
 
 def _check_watchlist_entry(sym):
-    if PRECLOSE_BUY_ENABLED and not _is_crypto(sym):
-        if not _nbf_active(sym):
-            return   # الأسهم تُشترى على شمعة الإشارة 15:55، أو احتياطياً (الطريقة القديمة) في الشمعة التالية فقط
     with _entry_lock:
         _check_watchlist_entry_locked(sym)
 
@@ -8264,6 +8295,9 @@ def start_watchlist_monitor(interval_sec=ENTRY_MONITOR_NORMAL_SEC):
                             or (9 * 60 + 30 <= m < 9 * 60 + 30 + ENTRY_FAST_OPEN_MINUTES)):
                         if is_trading_day_safe(now_et.date()):
                             _sleep = ENTRY_MONITOR_FAST_SEC
+                    if (_sleep > DIP_ENTRY_POLL_SEC and _is_regular_market_open(now_et)
+                            and not _dip_deadline_passed(now_et) and _any_dip_waiting()):
+                        _sleep = DIP_ENTRY_POLL_SEC
             except Exception:
                 pass
             time.sleep(_sleep)
@@ -8295,9 +8329,9 @@ def _rep_zone(z):
     """سطر مختصر لمنطقة: النطاق + القوة + اللمسات + البعد."""
     if not z:
         return "غير متاح"
-    rng = f"${z['from']:.2f}" if abs(float(z['to']) - float(z['from'])) < 1e-9 else f"${z['from']:.2f}–${z['to']:.2f}"
+    rng = f"${z['from']:.2f}" if abs(float(z['to']) - float(z['from'])) < 1e-9 else f"${z['from']:.2f}${z['to']:.2f}"
     stg = _STRENGTH_AR.get(z.get('strength'), z.get('strength') or '-')
-    return f"{rng} ({stg}، {z.get('touches', 0)} لمسة) — يبعد {z.get('distance_pct', 0):.1f}%"
+    return f"{rng} ({stg}، {z.get('touches', 0)} لمسة)  يبعد {z.get('distance_pct', 0):.1f}%"
 
 
 def _rep_num(x, nd=1, suffix=""):
@@ -8355,7 +8389,7 @@ def _rep_candidate_block(it, b):
     fund = (b.get('fundamental') or {}).get('decision')
     out.append(f"   📰 <b>الأخبار:</b> {_NEWS_AR.get(str(b.get('news_vote') or 'NEUTRAL').upper(), '⚪ محايدة')} | فحص أساسي: {_h(fund or '-')}")
     for h in heads:
-        out.append(f"      • {_h(safe_truncate(h, 110))}")
+        out.append(f"       {_h(safe_truncate(h, 110))}")
     if it.get('reason_ar'):
         out.append(f"   🧠 <i>{_h(it['reason_ar'])}</i>")
     return "\n".join(out)
@@ -8380,7 +8414,7 @@ def _rep_top_pick_line(ordered, briefs):
     nv = str(b.get('news_vote') or 'NEUTRAL').upper()
     bits.append({'POSITIVE': 'أخبار إيجابية', 'NEGATIVE': 'أخبار سلبية'}.get(nv, 'أخبار محايدة'))
     bits.append(f"سكور {_rep_num(b.get('bot_rank_score'), 1)}")
-    return f"🥇 <b>المرشح الأول: {_h(top['symbol'])}</b> — " + "، ".join(bits)
+    return f"🥇 <b>المرشح الأول: {_h(top['symbol'])}</b>  " + "، ".join(bits)
 
 
 def _send_long_telegram(lines, disable_notification=False):
@@ -8515,14 +8549,13 @@ def run_ai_morning_filter_once():
     send_telegram("\n".join(lines), disable_notification=False)
     print(f"   ✅ [AI Morning] اكتملت خطة اليوم ({len(ordered)} سهم) وتحدّثت لوحة تيليجرام")
     return True
-# ─── محرك الشراء على شمعة الإشارة قبل الإغلاق (15:30 تجهيز + رسالة ذكاء واحدة | 15:55 تنفيذ) ───
 # ==============================================================================
 # v019.28  سجل القرارات (CSV) + الدخول الاحتياطي على الشمعة التالية + رؤية تيليجرام موسّعة
 # لا يغيّر شروط الإشارة ولا الخروج ولا الوقف ولا جني الأرباح إطلاقاً.
 # ==============================================================================
 import csv as _csv
 
-NEXT_BAR_FALLBACK_ENABLED    = True    # لو ما اتنفّذش 15:55 → يحاول بالطريقة القديمة على افتتاح الشمعة التالية (لو الإشارة ثبتت عند الإغلاق)
+NEXT_BAR_FALLBACK_ENABLED    = False   # معطّل: مسار الشراء قبل الإغلاق اتحذف نهائياً
 NEXT_BAR_FALLBACK_ON_FILTERS = False   # True = حتى المستبعدين بفلاتر الجودة (SMA50/مطاردة/قمة/حجم/مدى) يدخلون احتياطياً
 DECISION_LOG_FILE            = f"bot_decisions_log_{MODE_SUFFIX}.csv"
 DECISION_LOG_DASH_ROWS       = 10      # عدد الأسطر في تبويب السجل بالرسالة المثبتة
@@ -8805,58 +8838,6 @@ def _nbf_on_old_exec(sym, entry, ticket, info, tp, atr):
             f"<b>{_h(sym)}</b> [{_h(sec)}] @ {_f2(entry)} | هدف {_f2(tp)} | ATR {_f2(atr)} | {_h(str((info or {}).get('profit_mode', '')))}{extra}",
             silent=False)
 
-def _preclose_reject(sym, reason, stage, price):
-    """رفض أثناء 15:55: مع الاحتياطي مفعّل لا نستهلك الإشارة (يقرر القرار النهائي _preclose_report_results)."""
-    if NEXT_BAR_FALLBACK_ENABLED:
-        print(f"   ⛔ preclose skip {sym}: {stage}: {reason}")
-        try:
-            _bridge_diag['stage4']['rejected'].append({
-                'sym': sym, 'reason': reason, 'stage': stage, 'price': float(price or 0), 'ts': datetime.now().isoformat()})
-        except Exception:
-            pass
-        _record_stage4_rejected(sym, reason, stage=stage, price=price)
-    else:
-        _reject_entry(sym, reason, stage, price, _log=False)
-
-def _preclose_report_results(cands, results, plan):
-    """بعد 15:55: يسجّل نتيجة كل مرشح + يحجز الاحتياطي + يرسل رسالة تفصيلية واحدة."""
-    now_s = datetime.now(ET).strftime('%H:%M ET')
-    ok_l, skip_l = [], []
-    n_fb = 0
-    for c in cands:
-        sym = c['sym']
-        res = str(results.get(sym, ''))
-        hit = c.get('hit') or {}
-        price = hit.get('price')
-        sec = _resolve_unified_sector(sym)
-        if res.startswith("✅"):
-            t = open_trades.get(sym) or {}
-            real = t.get('entry') or price
-            _dlog(sym, 'EXECUTED', res, 'preclose_buy', real)
-            ok_l.append(f" <b>{_h(sym)}</b> [{_h(sec)}] @ {_f2(real)} | هدف {_f2(hit.get('tp'))} | ATR {_f2(hit.get('atr'))}")
-            continue
-        hard = ("مرفوض منك" in res) or ("حجبه الذكاء" in res)
-        fb = False
-        if not hard:
-            fb = _nbf_register(sym, res, price)
-        _dlog(sym, 'SKIPPED_FALLBACK' if fb else 'SKIPPED', res, 'preclose_buy', price)
-        if fb:
-            n_fb += 1
-        skip_l.append(f" <b>{_h(sym)}</b> [{_h(sec)}]  {_h(safe_truncate(res, 130))}" + ("  ↪️ <i>احتياطي</i>" if fb else ""))
-    lines = [f"🎯 <b>{_h(MODE_TAG)} نتيجة التنفيذ {now_s}</b>"]
-    if ok_l:
-        lines.append(f"✅ <b>تم الشراء ({len(ok_l)}):</b>")
-        lines += ok_l
-    if skip_l:
-        lines.append(f"⏭️ <b>لم يُشترَ ({len(skip_l)}):</b>")
-        lines += skip_l
-    lines.append(f"📋 المحصلة: اشترى {len(ok_l)} | تخطّى {len(skip_l)} | احتياطي للشمعة التالية {n_fb}")
-    if n_fb:
-        nxt = _nbf_next_session_date(datetime.now(ET).date())
-        lines.append(f"<i>↪️ الاحتياطي: لو الإشارة ثبتت عند الإغلاق يدخل بالطريقة القديمة في افتتاح {nxt}، "
-                     f"ولو لأ يتخطى ويتسجل السبب في السجل.</i>")
-    send_telegram("\n".join(lines), disable_notification=False)
-
 def _send_log_text(n=15):
     rows = list(reversed(_dlog_tail(n)))
     if not rows:
@@ -8875,7 +8856,7 @@ def _send_eod_summary(day=None):
     cnt = Counter(r.get('status', '') for r in rows)
     lines = [f"🧾 <b>{_h(MODE_TAG)} ملخص اليوم {day}</b>"]
     if not rows:
-        lines.append("ما فيش أي قرارات مسجلة النهارده (البوت ما جهّزش مرشحين أو ما كانش شغال 15:3015:55).")
+        lines.append("ما فيش أي قرارات مسجلة النهارده (ما فيش مرشحين النهارده أو السعر ما نزلش لنقطة الدخول).")
         send_telegram("\n".join(lines), disable_notification=True)
         return
     ex = [r for r in rows if r.get('status') in ('EXECUTED', 'FALLBACK_EXECUTED', 'EXECUTED_NEXT_BAR')]
@@ -8894,16 +8875,6 @@ def _send_eod_summary(day=None):
         lines.append("↪️ <b>احتياطي للشمعة التالية:</b> " + "، ".join(_h(s) for s, _ in pend))
     lines.append("<i>اكتب 4 أو /log لعرض آخر 15 سطر من السجل.</i>")
     send_telegram("\n".join(lines), disable_notification=True)
-
-def _preclose_extras(now, st):
-    try:
-        _nbf_housekeeping(now)
-        if (now.weekday() < 5 and now.hour == 16 and now.minute >= EOD_SUMMARY_MINUTE_ET
-                and st.get('eod_day') != now.date() and is_trading_day_safe(now.date())):
-            st['eod_day'] = now.date()
-            _send_eod_summary(now.date())
-    except Exception as e:
-        print(f"   ⚠️ preclose extras: {e}")
 
 def _generate_log_chart_png(d, out_path=PERF_CHART_FILE):
     if not MATPLOTLIB_OK:
@@ -8978,396 +8949,6 @@ def _build_log_caption(upd):
     lines.append("<i>اكتب 4 لعرض السجل كامل كرسالة.</i>")
     return "\n".join(lines)
 
-
-_preclose_info = {}
-_preclose_state = {'day': None, 'candidates': [], 'warm': {}, 'prepared': False, 'warmed': False,
-                   'bought': False, 'missed': False}
-def _preclose_reset_if_new_day(today):
-    if _preclose_state.get('day') != today:
-        _preclose_state.update({'day': today, 'candidates': [], 'warm': {}, 'prepared': False,
-                                'warmed': False, 'bought': False, 'missed': False})
-def _preclose_evaluate(sym, df, today, live_price=None):
-    """الإشارة نفسها = confluence_entry_ready في نسخة 14، لكن على شمعة اليوم قبل إغلاقها بـ 5 دقائق.
-    يرجع (hit_dict | None, reason)."""
-    try:
-        dates = pd.to_datetime(df['timestamp'], utc=True).dt.tz_convert('America/New_York').dt.date
-    except Exception:
-        return None, "bad_timestamps"
-    done = df[dates < today]
-    cur = df[dates == today]
-    if cur.empty:
-        return None, "no_today_bar"
-    if len(done) < 60:
-        return None, "short_history"
-    r = cur.iloc[-1]
-    bar_close = float(r['close'])
-    price = bar_close
-    if live_price and live_price > 0:
-        if abs(live_price / bar_close - 1.0) * 100.0 > PRECLOSE_PRICE_TOL_PCT:
-            return None, f"stale_price(yf={bar_close:.2f},alpaca={live_price:.2f})"
-        price = float(live_price)
-    hi = max(float(r['high']), price)
-    lo = min(float(r['low']), price)
-    ind = SuperATR(atr_period=TREND_ATR_PERIOD, factor=3.0)
-    if not ind.prime(done, is_crypto=False, strict=False):
-        return None, "prime_failed"
-    ind._commit(float(r['open']), hi, lo, price, volume=float(r['volume']), bar_date=today)
-    if not ind.confluence_entry_ready:
-        return None, "no_signal"
-    close_s = pd.concat([done['close'], pd.Series([price])]).astype(float)
-    sma50 = close_s.rolling(50).mean()
-    high20 = float(done['high'].tail(20).max())
-    prev_close = float(done['close'].iloc[-1])
-    day_gain = (price / prev_close - 1.0) * 100.0 if prev_close > 0 else 0.0
-    dist_high20 = (high20 - price) / high20 * 100.0 if high20 > 0 else 0.0
-    avg_vol = float(done['volume'].tail(20).mean())
-    rvol = float(r['volume']) / avg_vol if avg_vol > 0 else 0.0
-    if PRECLOSE_EXTRA_FILTERS:
-        if PRECLOSE_REQUIRE_SMA50_UP and not (price > sma50.iloc[-1] > sma50.iloc[-11]):
-            return None, "below_or_falling_sma50"
-        if day_gain > PRECLOSE_MAX_DAY_GAIN_PCT:
-            return None, f"chasing(+{day_gain:.1f}%)"
-        if dist_high20 < PRECLOSE_MIN_DIST_HIGH20_PCT:
-            return None, "near_20d_high"
-        if rvol < PRECLOSE_MIN_RVOL:
-            return None, "low_rvol"
-        if PRECLOSE_MAX_RANGE_POS and hi > lo and (price - lo) / (hi - lo) > PRECLOSE_MAX_RANGE_POS:
-            return None, "top_of_day_range"
-    atr = float(getattr(ind, 'pending_atr', 0) or 0)
-    if atr <= 0 and getattr(ind, 'atr_history', None):
-        atr = float(ind.atr_history[-1])
-    tp = float(getattr(ind, 'pending_tp', 0) or 0)
-    if tp <= price:
-        tp = round(price + max(TP_ATR_MULT * atr, price * 0.005), 4)
-    range_pos = ((price - lo) / (hi - lo)) if hi > lo else 0.5
-    return {'sym': sym, 'price': price, 'day_gain': day_gain, 'dist_high20': dist_high20, 'range_pos': range_pos,
-            'rvol': rvol, 'atr': atr, 'tp': tp, 'ind': ind}, "ok"
-def _preclose_check(sym, today):
-    df = _fetch_yfinance_bars(sym, WARMUP_BARS)
-    if df is None or df.empty:
-        return None, None, "no_data"
-    live = None
-    try:
-        live = float(_get_latest_price(sym) or 0) or None
-    except Exception:
-        live = None
-    hit, why = _preclose_evaluate(sym, df, today, live_price=live)
-    return hit, df, why
-_PRECLOSE_FILTER_AR = {
-    'below_or_falling_sma50': 'تحت SMA50 أو SMA50 هابط',
-    'chasing': 'مطاردة صعود اليوم',
-    'near_20d_high': 'قريب من قمة 20 يوم',
-    'low_rvol': 'حجم تداول ضعيف',
-    'top_of_day_range': 'السعر في أعلى مدى اليوم',
-}
-_PRECLOSE_FILTER_KEYS = set(_PRECLOSE_FILTER_AR.keys())
-
-def run_preclose_prepare():
-    """15:30: فحص كل قائمة البوت → أقوى 12 → رسالة واحدة للذكاء الاصطناعي (فلتر/ترتيب/حجب) + تسجيل كل سهم بسببه."""
-    today = datetime.now(ET).date()
-    with _state_lock:
-        rejected = set((_daily_state.get('user_rejected') or {}).keys())
-    if _kv_get('ai_call_date') != today.isoformat():
-        with _state_lock:
-            _daily_state['ai_plan'] = {k: v for k, v in (_daily_state.get('ai_plan') or {}).items()
-                                       if isinstance(v, dict) and v.get('user_override')}
-    syms = []
-    for sym in list(watchlist.keys()):
-        if _is_crypto(sym) or sym in open_trades or sym in rejected or is_blacklisted(sym):
-            continue
-        try:
-            ok_lin, _ = _lineage_ok(sym)
-        except Exception:
-            ok_lin = False
-        if ok_lin:
-            syms.append(sym)
-    def _one(sym):
-        try:
-            hit, df, why = _preclose_check(sym, today)
-            return sym, hit, df, why
-        except Exception as e:
-            return sym, None, None, f"exc:{str(e)[:40]}"
-    results = []
-    if syms:
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            results = list(ex.map(_one, syms))
-    reasons = Counter()
-    found = []
-    filtered = []          # إشارة موجودة لكن فلتر الجودة منعها
-    for sym, hit, df, why in results:
-        if not hit:
-            key = str(why).split('(')[0]
-            reasons[key] += 1
-            if key in _PRECLOSE_FILTER_KEYS:
-                filtered.append((sym, str(why)))
-            continue
-        try:
-            rank = _compute_smart_rank(sym, df, ind=hit['ind'])
-            score = float(rank.get('score') or 0)
-        except Exception:
-            score = 0.0
-        _preclose_info[sym] = {'bot_rank_score': score, 'atr': round(hit['atr'], 4),
-                               'atr_pct': round(hit['atr'] / hit['price'] * 100, 2) if hit['price'] > 0 else 0.0,
-                               'last_close': round(hit['price'], 4), 'today_gain_pct': round(hit['day_gain'], 2),
-                               'dist_from_20d_high_pct': round(hit['dist_high20'], 2), 'rvol': round(hit['rvol'], 2),
-                               'range_pos_pct': round(hit['range_pos'] * 100, 0)}
-        found.append({'sym': sym, 'score': score, 'hit': hit})
-    total_found = len(found)
-    found.sort(key=lambda x: (-x['score'], x['sym']))
-    cut = found[AI_FILTER_MAX_CANDIDATES:]            # إشارة سليمة لكن خارج أقوى 12
-    found = found[:AI_FILTER_MAX_CANDIDATES]          # أقوى 12 جهّزهم البوت
-    ai_note = ""
-    if found and _kv_get('ai_call_date') != today.isoformat():
-        ok, _plan, status = run_ai_morning_filter([x['sym'] for x in found])
-        if not ok:
-            ai_note = f"⚠️ فشل الذكاء الاصطناعي ({_h(str(status)[:80])})  الشراء بترتيب البوت."
-    with _state_lock:
-        plan = dict(_daily_state.get('ai_plan') or {})
-    def _order(x):
-        ai = plan.get(x['sym']) or {}
-        veto = 1 if (ai.get('decision') == 'VETO' and not ai.get('user_override')) else 0
-        return (veto, ai.get('ai_rank', 99), -x['score'], x['sym'])
-    found.sort(key=_order)
-    _preclose_state['candidates'] = found
-    with_signal = total_found + len(filtered)
-    summary = (f"فُحص {len(syms)} | بإشارة {with_signal} | مرشح {len(found)} | "
-               f"منعه فلتر {len(filtered)} | خارج أقوى {AI_FILTER_MAX_CANDIDATES}: {len(cut)}")
-    _preclose_state['last_summary'] = summary
-    cut_fb = []
-    try:
-        for sym, why in filtered:
-            _dlog(sym, 'EXCLUDED', f"إشارة موجودة لكن فلتر الجودة منعها: {why}", 'preclose_filter')
-            if NEXT_BAR_FALLBACK_ENABLED and NEXT_BAR_FALLBACK_ON_FILTERS:
-                _nbf_register(sym, f"فلتر: {why}")
-        for x in cut:
-            _dlog(x['sym'], 'EXCLUDED', f"خارج أقوى {AI_FILTER_MAX_CANDIDATES} مرشحاً (قوة {x['score']:.0f})",
-                  'preclose_cut', x['hit']['price'])
-            if _nbf_register(x['sym'], f"خارج أقوى {AI_FILTER_MAX_CANDIDATES} (قوة {x['score']:.0f})", x['hit']['price']):
-                cut_fb.append(x['sym'])
-        for i, x in enumerate(found, 1):
-            ai = plan.get(x['sym']) or {}
-            dec = ai.get('decision', 'BOT')
-            h = x['hit']
-            veto = (dec == 'VETO' and not ai.get('user_override'))
-            _dlog(x['sym'], 'AI_VETO' if veto else 'PREPARED',
-                  f"#{i} | AI={dec} | قوة {x['score']:.0f} | يوم {h['day_gain']:+.1f}% | RVOL {h['rvol']:.1f} | {ai.get('reason_ar', '')}",
-                  'preclose_prepare', h['price'])
-        if not found:
-            _dlog('-', 'NO_CANDIDATES', summary, 'preclose_prepare')
-    except Exception as e:
-        print(f"   ⚠️ preclose logging: {e}")
-    lines = [f"🎯 <b>{_h(MODE_TAG)} مرشحو الإغلاق ({len(found)})</b>  التنفيذ 15:{PRECLOSE_BUY_MINUTE} ET"]
-    for i, x in enumerate(found, 1):
-        ai = plan.get(x['sym'], {})
-        dec = ai.get('decision', 'BOT')
-        h = x['hit']
-        em = {'APPROVE': '✅', 'DIP_ONLY': '🟡', 'VETO': '⛔'}.get(dec, '🤖')
-        lines.append(f"{i}. {em} <b>{_h(x['sym'])}</b> [{_h(_resolve_unified_sector(x['sym']))}] | {dec} | قوة {x['score']:.0f}")
-        lines.append(f"   💲{h['price']:.2f} | اليوم {h['day_gain']:+.1f}% | RVOL {h['rvol']:.1f} | بُعد قمة20 {h['dist_high20']:.1f}% | مدى اليوم {h['range_pos'] * 100:.0f}%")
-        if ai.get('reason_ar'):
-            lines.append(f"   ↳ <i>{_h(ai.get('reason_ar'))}</i>")
-    if filtered:
-        lines.append(f"🚫 <b>إشارة موجودة لكن الفلتر منعها ({len(filtered)}):</b>")
-        for sym, why in filtered[:12]:
-            key = why.split('(')[0]
-            lines.append(f" <b>{_h(sym)}</b>  {_h(_PRECLOSE_FILTER_AR.get(key, key))} <i>({_h(safe_truncate(why, 40))})</i>")
-    if cut:
-        lines.append(f"✂️ <b>خارج أقوى {AI_FILTER_MAX_CANDIDATES} ({len(cut)}):</b> " + "، ".join(_h(x['sym']) for x in cut[:12])
-                     + (" ↪️ احتياطي للشمعة التالية" if cut_fb else ""))
-    if reasons:
-        top = "، ".join(f"{k}:{v}" for k, v in reasons.most_common(5))
-        lines.append(f"📊 {summary} | أسباب الاستبعاد: {_h(top)}")
-    else:
-        lines.append(f"📊 {summary}")
-    if ai_note:
-        lines.append(ai_note)
-    if not found:
-        lines.append("لا يوجد شراء اليوم.")
-    else:
-        lines.append("<i>الذكاء الاصطناعي رسالة واحدة اليوم: فلتر لما جهّزه البوت (ترتيب/حجب). الشراء 15:55.</i>")
-    send_telegram("\n".join(lines), disable_notification=False)
-    return found
-def run_preclose_warm():
-    """15:46: فحص الأخبار/الأساسيات/الفلتر الأخير مسبقاً حتى تكون لحظة 15:55 للسعر والسبريد والأمر فقط."""
-    cands = list(_preclose_state.get('candidates') or [])
-    def _w(c):
-        try:
-            ok, why, extra = _final_pre_entry_check(c['sym'])
-            return c['sym'], (ok, why, extra, time.time())
-        except Exception as e:
-            return c['sym'], (False, f"exc:{str(e)[:60]}", None, time.time())
-    if cands:
-        with ThreadPoolExecutor(max_workers=6) as ex:
-            for sym, res in ex.map(_w, cands):
-                _preclose_state['warm'][sym] = res
-def run_preclose_buy():
-    today = datetime.now(ET).date()
-    cands = list(_preclose_state.get('candidates') or [])
-    if not cands:
-        _sm = _preclose_state.get('last_summary') or ''
-        _dlog('-', 'NO_CANDIDATES', 'لا شراء اليوم  لا مرشحين عند 15:55. ' + _sm, 'preclose_buy')
-        send_telegram(f"🎯 <b>{_h(MODE_TAG)} {datetime.now(ET).strftime('%H:%M ET')}</b>  لا شراء اليوم (لا مرشحين).\n<i>{_h(_sm)}</i>",
-                      disable_notification=False)
-        return
-    with _state_lock:
-        plan = dict(_daily_state.get('ai_plan') or {})
-    def _fresh(c):
-        try:
-            hit, _df, why = _preclose_check(c['sym'], today)
-            return c['sym'], hit, why
-        except Exception as e:
-            return c['sym'], None, f"exc:{str(e)[:40]}"
-    fresh = {}
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for sym, hit, why in ex.map(_fresh, cands):
-            fresh[sym] = (hit, why)
-    results = {c['sym']: "⏹️ لم يُعالج (انتهى الوقت أو السوق مغلق)" for c in cands}
-    def _time_ok():
-        n = datetime.now(ET)
-        return (n.hour, n.minute) < (15, PRECLOSE_LAST_MINUTE) and _is_regular_market_open()
-    def _try(c, final):
-        sym = c['sym']
-        with _state_lock:
-            ai = dict((_daily_state.get('ai_plan') or {}).get(sym) or {})
-            rej = sym in (_daily_state.get('user_rejected') or {})
-        if rej or sym in open_trades or is_blacklisted(sym):
-            return "⏭️ مرفوض منك / مفتوح بالفعل / محظور"
-        if ai.get('decision') == 'VETO' and not ai.get('user_override'):
-            return f"⛔ حجبه الذكاء: {ai.get('reason_ar', '')}"
-        cap = _sector_cap(_resolve_unified_sector(sym))
-        if cap and _open_sector_counts().get(_resolve_unified_sector(sym), 0) >= cap:
-            return f"⏭️ القطاع وصل للحد الأقصى ({cap})"
-        corr = _correlation_block(sym)
-        if corr:
-            return f"⏭️ {corr}"
-        hit, why = fresh.get(sym) or (None, "no_fresh")
-        if not hit:
-            return f"⏭️ اختفت الإشارة/الشروط: {why}"
-        price = float(_get_latest_price(sym) or hit['price'])
-        if ai.get('decision') == 'DIP_ONLY' and ai.get('max_entry_price') and price > float(ai['max_entry_price']):
-            return f"⏭️ السعر {price:.2f} أعلى من حد الذكاء {float(ai['max_entry_price']):.2f}"
-        gate, _sp, sp_why = _check_pre_entry_spread(sym, ref_price=price)
-        if gate != 'GO':
-            if not final and (datetime.now(ET).minute < PRECLOSE_LAST_MINUTE - 1):
-                return "RETRY"
-            _preclose_reject(sym, sp_why, "preclose_spread", price)
-            return f"⏭️ السبريد: {sp_why}"
-        warm = _preclose_state['warm'].get(sym)
-        if warm and (time.time() - warm[3]) < 900:
-            ok_pre, why_pre, extra = warm[0], warm[1], warm[2]
-        else:
-            ok_pre, why_pre, extra = _final_pre_entry_check(sym)
-        if not ok_pre:
-            _preclose_reject(sym, why_pre, "preclose_check", price)
-            return f"⏭️ فحص الأخبار/الأساسيات: {why_pre}"
-        ticket = generate_trade_id(sym)
-        ok_exec, msg, info = execute_paper_trade(
-            sym, entry_estimate=price, tp_estimate=hit['tp'], sentiment='CONFLUENCE_PRECLOSE',
-            fundamental_decision=(extra or {}).get('fv', {}).get('decision', 'PASS'),
-            notional_override=AUTO_BRIDGE_EXECUTE_NOTIONAL, atr_at_entry=hit['atr'],
-            ticket=ticket, preclose=True)
-        if not ok_exec:
-            if _is_temporary_failure(msg) and not final:
-                return "RETRY"
-            _preclose_reject(sym, msg, "execute", price)
-            return f"❌ لم يتم الشراء: {msg}"
-        real = float((open_trades.get(sym) or {}).get('entry') or price)
-        indicators[sym] = hit['ind']
-        try:
-            _attach_origin_to_trade(sym, info, str(today))
-        except Exception:
-            pass
-        try:
-            _record_stage4_executed(sym, real, ticket, qty=float((info or {}).get('qty', 0)),
-                                    tp=float(hit['tp']), atr=float(hit['atr'] or 0),
-                                    fund_decision=(extra or {}).get('fv', {}).get('decision', 'PASS'),
-                                    news_sentiment=(extra or {}).get('news_code', 'N/A'),
-                                    profit_mode=(info or {}).get('profit_mode'))
-        except Exception:
-            pass
-        w = watchlist.get(sym)
-        if w:
-            w['entry_fired'] = True
-        _remove_from_all_pipelines(sym, "executed_ok")
-        print(f"   ✅ preclose EXEC {sym} @ {real:.4f} | SEC={_resolve_unified_sector(sym)} | ticket={ticket}")
-        return f"✅ تم الشراء @ {real:.2f}"
-    pending = list(cands)
-    retry = []
-    while pending and _time_ok():
-        with _trades_lock:
-            open_n = sum(1 for t in open_trades.values() if (t.get('qty_remaining') or 0) > 0)
-        if MAX_OPEN_TRADES and open_n >= MAX_OPEN_TRADES:
-            for c in pending:
-                results[c['sym']] = f"⏭️ الحد الأقصى للصفقات ({open_n}/{MAX_OPEN_TRADES})"
-            pending = []
-            break
-        counts = _open_sector_counts()
-        pending.sort(key=lambda c: (counts.get(_resolve_unified_sector(c['sym']), 0),
-                                    (plan.get(c['sym']) or {}).get('ai_rank', 99), -c['score']))
-        c = pending.pop(0)
-        try:
-            st = _try(c, final=False)
-        except Exception as e:
-            st = f"⚠️ خطأ: {str(e)[:80]}  راجع Alpaca"
-        if st == "RETRY":
-            retry.append(c)
-        else:
-            results[c['sym']] = st
-    if retry and _time_ok():
-        time.sleep(15)
-        for c in retry:
-            if not _time_ok():
-                break
-            try:
-                results[c['sym']] = _try(c, final=True)
-            except Exception as e:
-                results[c['sym']] = f"⚠️ خطأ: {str(e)[:80]}  راجع Alpaca"
-    try:
-        _preclose_report_results(cands, results, plan)
-    except Exception as _e:
-        print(f"   ⚠️ preclose report: {_e}")
-        lines = [f"🎯 <b>{_h(MODE_TAG)} نتيجة الشراء {datetime.now(ET).strftime('%H:%M ET')}</b>"]
-        lines += [f" <b>{_h(k)}</b>: {_h(safe_truncate(v, 150))}" for k, v in results.items()]
-        send_telegram("\n".join(lines), disable_notification=False)
-def start_preclose_trader():
-    if not PRECLOSE_BUY_ENABLED:
-        return
-    def loop():
-        while True:
-            try:
-                now = datetime.now(ET)
-                day = now.date()
-                _preclose_reset_if_new_day(day)
-                st = _preclose_state
-                _preclose_extras(now, st)
-                if now.weekday() < 5 and now.hour == 15 and is_trading_day_safe(day):
-                    if (not st['prepared']) and PRECLOSE_PREP_MINUTE <= now.minute < PRECLOSE_BUY_MINUTE:
-                        st['prepared'] = True
-                        if _is_regular_market_open(now):
-                            run_preclose_prepare()
-                        else:
-                            print("   ⚠️ preclose: السوق مغلق (إغلاق مبكر؟)  لا تجهيز اليوم")
-                            _dlog('-', 'NO_PREP', 'السوق مغلق وقت التجهيز (إغلاق مبكر؟)  لا تجهيز اليوم', 'preclose_prepare')
-                    elif st['prepared'] and (not st['warmed']) and PRECLOSE_WARM_MINUTE <= now.minute < PRECLOSE_BUY_MINUTE:
-                        st['warmed'] = True
-                        run_preclose_warm()
-                    elif st['prepared'] and (not st['bought']) and now.minute >= PRECLOSE_BUY_MINUTE:
-                        st['bought'] = True
-                        run_preclose_buy()
-                    elif (not st['prepared']) and now.minute >= PRECLOSE_BUY_MINUTE and not st['missed']:
-                        st['missed'] = True
-                        _dlog('-', 'MISSED_WINDOW', 'فات موعد التجهيز: البوت لم يكن يعمل 15:3015:55  لا شراء اليوم', 'preclose_prepare')
-                        send_telegram("⚠️ فات موعد تجهيز الإغلاق اليوم (البوت لم يكن يعمل 15:3015:55)  لا شراء.")
-            except Exception as e:
-                print(f"   ⚠️ preclose trader: {e}")
-                try:
-                    _notify_urgent(f"خطأ في دورة شراء الإغلاق: {e}")
-                except Exception:
-                    pass
-            time.sleep(5)
-    threading.Thread(target=loop, daemon=True).start()
-    send_telegram(f"🎯 <b>{_h(MODE_TAG)} البوت يعمل</b>  التجهيز 15:{PRECLOSE_PREP_MINUTE} (رسالة ذكاء واحدة) والشراء 15:{PRECLOSE_BUY_MINUTE} بتوقيت نيويورك")
-    print(f"   🎯 preclose trader started (prep 15:{PRECLOSE_PREP_MINUTE} | warm 15:{PRECLOSE_WARM_MINUTE} | buy 15:{PRECLOSE_BUY_MINUTE} ET)")
 
 def start_ai_morning_scheduler():
     if not (AI_FILTER_ENABLED and GEMINI_API_KEY):
@@ -9664,7 +9245,7 @@ def start_bar_close_scheduler():
 
 def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
                         fundamental_decision="PASS", notional_override=None,
-                        atr_at_entry=None, ticket=None, preclose=False):
+                        atr_at_entry=None, ticket=None):
     is_crypto = _is_crypto(ticker)
     now_et = datetime.now(ET)
     _lok, _lwhy = _lineage_ok(ticker)
@@ -9677,10 +9258,12 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
     minutes = now_et.hour * 60 + now_et.minute
     in_rth = _is_regular_market_open(now_et)
 
-    if ENTRY_SMOOTH_GUARD_ENABLED and not preclose:
+    if not is_crypto and DIP_ENTRY_ENABLED and _dip_deadline_passed(now_et):
+        return (False, f"dip_deadline_passed({DIP_ENTRY_DEADLINE_HOUR}:{DIP_ENTRY_DEADLINE_MIN:02d} ET): لا شراء", None)
+    if ENTRY_SMOOTH_GUARD_ENABLED:
         if not is_crypto:
             _min_open = minutes - (9 * 60 + 30)
-            if _min_open > ENTRY_CUTOFF_MINUTES:
+            if (not DIP_ENTRY_ENABLED) and _min_open > ENTRY_CUTOFF_MINUTES:
                 return (False, f"missed_entry_cutoff({_min_open}m>{ENTRY_CUTOFF_MINUTES}m)", None)
         else:
             _now_utc = datetime.now(timezone.utc)
@@ -9877,8 +9460,7 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
             'source': 'scanner_s3', 'origin': {},
             'sector': sector_lbl, 'notional': notional,
             'ai_first_target': ai_first_target, 'ai_reason': ai_reason,
-            # شراء قبل الإغلاق: شمعة اليوم لا تُحسب في عدّاد الشموع ولا يُفحص الخروج عليها (نفس سلوك 14)
-            '_last_committed_bar_date': (now_et.date() if preclose else None),
+            '_last_committed_bar_date': None,
         }
         _missing_pos_strikes.pop(ticker, None)
     _notify_entry(
@@ -11086,7 +10668,7 @@ def start_scanner_scheduler(interval_sec=None):
 
 def main():
     print("=" * 50)
-    print(f"🚀 بدأ v019.27-preclose-ai {MODE_TAG}")
+    print(f"🚀 بدأ v019.29-dip-entry {MODE_TAG}")
     print("=" * 50)
     init_db()
     _load_prev_cycle_from_db()
@@ -11107,10 +10689,7 @@ def main():
     start_news_exit_monitor(interval_sec=120)
     start_time_stop_monitor(interval_sec=3600)
     start_bar_close_scheduler()
-    if PRECLOSE_BUY_ENABLED:
-        start_preclose_trader()
-    else:
-        start_ai_morning_scheduler()
+    start_ai_morning_scheduler()
     start_watchlist_monitor(interval_sec=ENTRY_MONITOR_NORMAL_SEC)
     start_daily_performance_report()
     start_scanner_scheduler(interval_sec=SCANNER_INTERVAL_SEC)
