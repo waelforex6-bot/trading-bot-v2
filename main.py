@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+# v019.31: قفل لكل صفقة يمنع البيع/التسجيل المزدوج + إلغاء رسالة الدخول المكررة + حذف بقايا الدخول الاحتياطي (مسار 15:55 الملغي)
+# v019.30: توحيد التوقيت (نيويورك) + المشرف يُعرَف تلقائياً ودائماً + Alpaca المرجع الوحيد للأرقام + كشف Alpaca الرسمي (أمر 5 / زر 🏦) مع ملف CSV
 # v019.29-dip-entry  فلتر الذكاء الاصطناعي الصباحي (مرة واحدة 9:00 ص ET) + مؤشر الأداء التفاعلي + تنويع القطاعات
 # - اكتشاف تلقائي من المفتاح (PK تجريبي / AK حقيقي) + عزل تام لقاعدة البيانات وملف الحالة
 # - أسهم وصناديق ETFs أمريكية فقط (إيقاف الكريبتو تماماً) | مبلغ الصفقة $3.75 على 3 مراحل
@@ -17,7 +19,7 @@
 # ==============================================================================
 # PART 1 / 12: IMPORTS, SECRETS & CONFIGURATION (الإعدادات والثوابت)
 # ==============================================================================
-import os, sqlite3, nest_asyncio, json, time, threading, sys, math, re, copy
+import os, sqlite3, nest_asyncio, json, time, threading, sys, math, re, copy, functools
 import html as _html
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
@@ -629,6 +631,39 @@ bounce_watchlist = {}
 _stock_hist_client = None
 _crypto_hist_client = None
 _trades_lock = threading.RLock()
+
+# ─── قفل خاص بكل صفقة: يمنع خيطين (المراقبة / الأخبار / إغلاق الشمعة / الإغلاق اليدوي / المزامنة)
+#     من البيع أو تسجيل الخروج لنفس الصفقة في نفس اللحظة ───
+_trade_locks = {}
+_trade_locks_guard = threading.Lock()
+
+def _trade_lock(ticker):
+    with _trade_locks_guard:
+        lk = _trade_locks.get(ticker)
+        if lk is None:
+            lk = threading.RLock()
+            _trade_locks[ticker] = lk
+        return lk
+
+def _with_trade_lock(timeout=None):
+    """timeout=None: لو الصفقة مشغولة بعملية أخرى نتخطى الآن (الفحص القادم يعيد المحاولة).
+    timeout=رقم: ننتظر حتى هذا العدد من الثواني ثم نتخطى.
+    بعد أخذ القفل: لو الصفقة أُغلقت أو استُبدلت أثناء الانتظار لا نعمل على نسخة قديمة."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(ticker, *args, **kwargs):
+            lk = _trade_lock(ticker)
+            got = lk.acquire(blocking=False) if timeout is None else lk.acquire(timeout=float(timeout))
+            if not got:
+                return False
+            try:
+                if args and isinstance(args[0], dict) and open_trades.get(ticker) is not args[0]:
+                    return False
+                return fn(ticker, *args, **kwargs)
+            finally:
+                lk.release()
+        return wrapper
+    return deco
 _missing_pos_strikes = {}
 
 _ai_on = bool(AI_FILTER_ENABLED and GEMINI_API_KEY)
@@ -1024,8 +1059,6 @@ def _ledger_release_after_close(sym):
 _FORGET_REASON_PREFIXES = ('trend_reversal', 'weak_trend', 'prep_expired', 'not_hot')
 
 def _remove_from_all_pipelines(sym, reason="unknown"):
-    try: _nbf_on_removed(sym, reason)
-    except Exception as _e: print(f"   ⚠️ nbf_on_removed: {_e}")
     w = watchlist.pop(sym, None)
     bounce_watchlist.pop(sym, None)
     if reason == "executed_ok":
@@ -1677,9 +1710,24 @@ def _delete_telegram_message(message_id):
 def _notify_urgent(msg):
     send_telegram(f"🚨 <b>{_h(MODE_TAG)} تنبيه طارئ</b>\n{_h(safe_truncate(msg, 400))}", disable_notification=True)
 
+def _entry_dt_et(v):
+    """وقت فتح الصفقة بتوقيت نيويورك (aware). السجلات القديمة المحفوظة بدون منطقة زمنية = توقيت السيرفر المحلي."""
+    try:
+        if v is None or v == '':
+            return None
+        d = datetime.fromisoformat(str(v))
+        if d.tzinfo is None:
+            d = d.astimezone()
+        return d.astimezone(ET)
+    except Exception:
+        return None
+
 def _format_duration(entry_iso):
     try:
-        delta = datetime.now() - datetime.fromisoformat(entry_iso)
+        edt = _entry_dt_et(entry_iso)
+        if edt is None:
+            return "غير معروف"
+        delta = datetime.now(ET) - edt
         return f"{delta.days} يوم / {delta.seconds // 3600} ساعة"
     except Exception:
         return "غير معروف"
@@ -1894,6 +1942,9 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
         {"text": lbl_log, "callback_data": "tab:log:0"},
         {"text": "🔄 تحديث فوري الآن", "callback_data": "tab:refresh:0"},
     ])
+    rows.append([
+        {"text": "🏦 كشف Alpaca الرسمي (5)", "callback_data": "alpaca_stmt"},
+    ])
     return {"inline_keyboard": rows}
 
 def notify_tomorrow_candidates(syms):
@@ -1935,14 +1986,22 @@ def _build_telegram_status_report():
     lines = [f"📊 <b>{_h(MODE_TAG)} التقرير الفوري (أمر 1)</b>", ""]
     with _trades_lock:
         ot = list(open_trades.items())
-    lines.append(f"📂 <b>الصفقات المفتوحة: {len(ot)}/{_cap_txt()}</b>")
+    lines.append(f"📂 <b>الصفقات المفتوحة: {len(ot)}/{_cap_txt()}</b> <i>(الأسعار والأرباح من Alpaca)</i>")
+    _pos_map_r = _alpaca_positions_map() if ot else {}
     if ot:
         for sym, t in ot[:25]:
             entry = float(t.get('entry') or 0)
             px = float(t.get('last_price') or t.get('last_bar_close') or entry)
             qty = float(t.get('qty_remaining') or 0)
-            pnl_pct = (px / entry - 1.0) * 100.0 if entry > 0 else 0.0
-            pnl_usd = (px - entry) * qty if entry > 0 else 0.0
+            _pm = _pos_map_r.get(sym)
+            if _pm and _pm['qty'] > 0 and _pm['px'] > 0:
+                px = _pm['px']
+                entry = _pm['avg'] or entry
+                pnl_usd = _truth_unrealized(sym, px, entry, qty, _pos_map_r)
+                pnl_pct = (pnl_usd / (entry * qty) * 100.0) if entry * qty > 0 else 0.0
+            else:
+                pnl_pct = (px / entry - 1.0) * 100.0 if entry > 0 else 0.0
+                pnl_usd = (px - entry) * qty if entry > 0 else 0.0
             sec_lbl = t.get('sector') or _resolve_unified_sector(sym)
             st_lbl = _trade_open_status_label(t)
             em = "🟢" if pnl_pct >= 0 else "🔴"
@@ -1976,6 +2035,12 @@ def _build_telegram_status_report():
         lines.append("")
         lines.append(f"⚡ <b>إشارات مكتملة بانتظار الدخول: {len(bw_keys)}</b> ({_names(bw_keys)})")
     lines.append("")
+    try:
+        lines += _alpaca_official_block_lines()
+    except Exception as e:
+        lines.append(f"⚠️ تعذّر سحب أرقام Alpaca الرسمية: {_h(str(e)[:120])}")
+    lines.append("")
+    lines.append("📒 <i>إحصائيات البوت الداخلية للتحليل فقط  الأرقام الرسمية هي أرقام Alpaca أعلاه (أمر 5)</i>")
     lines.append(build_performance_report())
     return "\n".join(lines)
 
@@ -2042,6 +2107,19 @@ def _ask_close_confirmation(sym):
     send_telegram(msg, reply_markup=kb)
 
 def _manual_close_trade_from_telegram(sym, silent_only=False, refresh_pinned_open=False, page=0):
+    lk = _trade_lock(sym)
+    if not lk.acquire(timeout=30):
+        if not silent_only:
+            send_telegram(f"⏳ <b>{_h(MODE_TAG)}</b> فيه عملية جارية على <b>{_h(sym)}</b> الآن  حاول الإغلاق بعد ثوانٍ.",
+                          disable_notification=True)
+        return False
+    try:
+        return _manual_close_trade_unlocked(sym, silent_only=silent_only,
+                                            refresh_pinned_open=refresh_pinned_open, page=page)
+    finally:
+        lk.release()
+
+def _manual_close_trade_unlocked(sym, silent_only=False, refresh_pinned_open=False, page=0):
     sym = str(sym or "").strip().upper()
     if not _is_crypto(sym) and not _is_regular_market_open():
         if not silent_only:
@@ -2110,11 +2188,57 @@ def _tg_answer_callback(callback_id, text="", show_alert=False):
     except Exception:
         pass
 
-def _is_tg_admin(cq):
-    if not TELEGRAM_ADMIN_IDS:
+_TG_ADMIN_KV = "tg_admin_ids"
+_tg_admin_lock = threading.Lock()
+
+def _tg_target_chat():
+    return str(TELEGRAM_CHAT_ID).strip().strip('"').strip("'")
+
+def _tg_admin_ids():
+    """المشرفون = TELEGRAM_ADMIN_IDS في .env + المشرف المحفوظ دائماً في قاعدة البيانات + صاحب المحادثة الخاصة."""
+    ids = set(TELEGRAM_ADMIN_IDS)
+    try:
+        raw = _kv_get(_TG_ADMIN_KV)
+        if raw:
+            ids |= {x.strip() for x in str(raw).split(",") if x.strip()}
+    except Exception:
+        pass
+    tc = _tg_target_chat()
+    if tc.isdigit():      # محادثة خاصة مع البوت: صاحبها هو المشرف تلقائياً
+        ids.add(tc)
+    return ids
+
+def _tg_user_label(obj):
+    u = (obj or {}).get("from") or {}
+    name = " ".join(x for x in [u.get("first_name"), u.get("last_name")] if x) or u.get("username") or ""
+    return f"{name} (ID {u.get('id', '?')})".strip()
+
+def _is_tg_admin(obj):
+    """يعمل مع الزر (callback_query) ومع الرسالة النصية. المشرف يُعرَف من رقم حسابه في تيليجرام
+    فلا يُسأل أبداً؛ وإذا لم يوجد أي مشرف مسجل يُحفظ أول شخص يتفاعل مع البوت مشرفاً دائماً."""
+    obj = obj or {}
+    tc = _tg_target_chat()
+    sc = str((obj.get("sender_chat") or {}).get("id", "")).strip()
+    if sc and sc == tc:    # منشور القناة نفسها أو مشرف مجهول في الجروب
         return True
-    uid = str(((cq or {}).get("from") or {}).get("id", "")).strip()
-    return uid in TELEGRAM_ADMIN_IDS
+    uid = str((obj.get("from") or {}).get("id", "")).strip()
+    if not uid:
+        return False
+    if uid in _tg_admin_ids():
+        return True
+    with _tg_admin_lock:
+        if not _tg_admin_ids():
+            _kv_set(_TG_ADMIN_KV, uid)
+            try:
+                send_telegram(
+                    f"👑 <b>تم تسجيلك مشرفاً دائماً للبوت</b>: {_h(_tg_user_label(obj))}\n"
+                    f"كل الأزرار والأوامر مفتوحة لك من الآن بدون أي سؤال.",
+                    disable_notification=True
+                )
+            except Exception:
+                pass
+            return True
+    return False
 
 def start_telegram_listener():
     if not (TELEGRAM_LISTENER_ENABLED and SIGNAL_CARD_ENABLED and TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
@@ -2169,6 +2293,12 @@ def start_telegram_listener():
                             print(f"   ℹ️ [TG] تجاهل زر من chat_id مختلف: {chat_id}")
                             continue
                         data = str(cq.get("data") or "")
+
+                        # ─── كشف حساب Alpaca الرسمي ───
+                        if data == "alpaca_stmt":
+                            _tg_answer_callback(cq.get("id"), "جاري سحب الكشف الرسمي من Alpaca...")
+                            threading.Thread(target=send_alpaca_statement, daemon=True).start()
+                            continue
 
                         # ─── التبديل بين تبويبات الرسالة المثبتة التفاعلية ───
                         if data.startswith("tab:"):
@@ -2298,6 +2428,23 @@ def start_telegram_listener():
                     txt = str(msg.get("text") or "").strip()
                     if not txt:
                         continue
+                    if not _tg_admin_ids():
+                        _is_tg_admin(msg)   # أول من يتفاعل يُسجَّل مشرفاً دائماً
+
+                    # 5) رقم 5 -> كشف حساب Alpaca الرسمي (المرجع الوحيد للأرقام)
+                    if txt.lower() in ("5", "٥", "/5", "/statement", "/alpaca", "كشف", "/كشف"):
+                        threading.Thread(target=send_alpaca_statement, daemon=True).start()
+                        continue
+
+                    # من أنا؟ (يعرض رقمك وهل أنت مشرف)
+                    if txt.lower() in ("/whoami", "/admin", "/id", "مين انا", "مين أنا"):
+                        _adm = _is_tg_admin(msg)
+                        send_telegram(
+                            f"🪪 {_h(_tg_user_label(msg))}\n"
+                            + ("👑 أنت مشرف البوت: كل الأزرار والأوامر مفتوحة لك." if _adm else "👤 أنت مشاهد فقط (العرض والتقارير)."),
+                            disable_notification=True
+                        )
+                        continue
 
                     # 1) رقم 1 -> التقرير الفوري نصياً
                     if txt.lower() in ("1", "١", "/1", "/report", "/status"):
@@ -2343,11 +2490,17 @@ def start_telegram_listener():
                     # 4) أوامر الموافقة أو الرفض بالاسم
                     m_app = re.fullmatch(r"(?:موافق|اوافق|أوافق|قبول|approve)\s+([A-Za-z]{1,5})", txt, flags=re.IGNORECASE)
                     if m_app:
+                        if not _is_tg_admin(msg):
+                            send_telegram("⛔ الموافقة متاحة لمشرف البوت فقط", disable_notification=True)
+                            continue
                         send_telegram(_user_approve_symbol(m_app.group(1)), disable_notification=True)
                         continue
 
                     m_rej = re.fullmatch(r"(?:رفض|ارفض|أرفض|الغاء|إلغاء|reject)\s+([A-Za-z]{1,5})", txt, flags=re.IGNORECASE)
                     if m_rej:
+                        if not _is_tg_admin(msg):
+                            send_telegram("⛔ الرفض متاح لمشرف البوت فقط", disable_notification=True)
+                            continue
                         send_telegram(_user_reject_symbol(m_rej.group(1)), disable_notification=True)
                         continue
 
@@ -2533,7 +2686,7 @@ def _notify_exit(ticker, t, reason, exit_price, qty_sold, is_full_close):
         ticket = t.get('ticket') or f"TRD-LEGACY-{t.get('trade_id', '?')}"
         entry = t.get('entry', 0) or 0
         qty_remaining = t.get('qty_remaining', 0)
-        entry_iso = t.get('entry_time', datetime.now().isoformat())
+        entry_iso = t.get('entry_time', datetime.now(ET).isoformat())
         if entry > 0 and exit_price > 0:
             pnl_pct = (exit_price / entry - 1) * 100
             pnl_usd = (exit_price - entry) * qty_sold
@@ -2633,6 +2786,391 @@ def _alpaca_reconcile(open_items, pos_map):
         elif abs(pm['qty'] - float(it['qty_rem'])) > max(1e-6, 0.03 * float(it['qty_rem'])):
             issues.append(f"{sym}: كمية البوت {float(it['qty_rem']):.4f} ≠ Alpaca {pm['qty']:.4f}")
     return issues
+# ==============================================================================
+# 🏦 كشف حساب Alpaca الرسمي  المرجع الوحيد للأرقام (أمر 5 / زر 🏦 في الرسالة المثبتة)
+# كل الأرقام هنا مسحوبة مباشرة من Alpaca API: الحساب، المراكز، التنفيذات، الإيداعات/السحوبات
+# ==============================================================================
+ALPACA_API_BASE = "https://api.alpaca.markets" if IS_LIVE else "https://paper-api.alpaca.markets"
+ALPACA_CASHFLOW_TYPES = ("CSD", "CSW", "JNLC", "ACATC")
+ALPACA_INCOME_TYPES = ("DIV", "INT", "FEE")
+ALPACA_STMT_CACHE_SEC = 300
+ALPACA_STMT_CSV_FILE = f"alpaca_statement_{MODE_SUFFIX}.csv"
+_alpaca_stmt_lock = threading.Lock()
+_alpaca_stmt_cache = {'ts': 0.0, 'data': None}
+
+def _alpaca_rest_get(path, params=None, timeout=20):
+    r = requests.get(
+        f"{ALPACA_API_BASE}{path}", params=params or {}, timeout=timeout,
+        headers={"APCA-API-KEY-ID": ALPACA_KEY, "APCA-API-SECRET-KEY": ALPACA_SECRET}
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"Alpaca {path} {r.status_code}: {r.text[:150]}")
+    return r.json()
+
+def _alpaca_activities(types, max_pages=60):
+    out = []
+    token = None
+    for _ in range(max_pages):
+        params = {"activity_types": ",".join(types), "direction": "desc", "page_size": 100}
+        if token:
+            params["page_token"] = token
+        page = _alpaca_rest_get("/v2/account/activities", params)
+        if not isinstance(page, list) or not page:
+            break
+        out.extend(page)
+        if len(page) < 100:
+            break
+        token = page[-1].get("id")
+        if not token:
+            break
+    return out
+
+def _act_dt_et(a):
+    v = (a or {}).get("transaction_time") or (a or {}).get("date")
+    if not v:
+        return None
+    try:
+        s = str(v)
+        if len(s) == 10:
+            return datetime.fromisoformat(s).replace(hour=16, tzinfo=ET)
+        ts = pd.Timestamp(s).floor("us")
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        return ts.tz_convert(ET).to_pydatetime()
+    except Exception:
+        return None
+
+def _act_amount(a):
+    try:
+        return float(a.get("net_amount") or 0)
+    except Exception:
+        return 0.0
+
+def _alpaca_fifo_realized(fills):
+    """الربح المحقق من تنفيذات Alpaca الفعلية بطريقة FIFO (أول داخل أول خارج)."""
+    _min_dt = datetime(1970, 1, 1, tzinfo=ET)
+    lots = defaultdict(list)
+    per_sym = defaultdict(float)
+    sells = []
+    unmatched_qty = 0.0
+    for f in sorted(fills, key=lambda a: (_act_dt_et(a) or _min_dt, str(a.get('id') or ''))):
+        sym = _normalize_alpaca_symbol(f.get('symbol') or '')
+        side = str(f.get('side') or '').lower()
+        try:
+            q = float(f.get('qty') or 0)
+            px = float(f.get('price') or 0)
+        except Exception:
+            continue
+        if not sym or q <= 0 or px <= 0:
+            continue
+        if side == 'buy':
+            lots[sym].append([q, px])
+        elif side.startswith('sell'):
+            rem = q
+            pnl = 0.0
+            matched = 0.0
+            cost = 0.0
+            while rem > 1e-9 and lots[sym]:
+                lq, lp = lots[sym][0]
+                take = min(lq, rem)
+                pnl += (px - lp) * take
+                cost += lp * take
+                matched += take
+                rem -= take
+                lots[sym][0][0] -= take
+                if lots[sym][0][0] <= 1e-9:
+                    lots[sym].pop(0)
+            if rem > 1e-9:
+                unmatched_qty += rem
+            if matched > 0:
+                per_sym[sym] += pnl
+                sells.append({'sym': sym, 'pnl': pnl, 'qty': matched, 'cost': cost, 'px': px, 'dt': _act_dt_et(f)})
+    total = sum(per_sym.values())
+    wins = [s for s in sells if s['pnl'] > 0]
+    losses = [s for s in sells if s['pnl'] < 0]
+    return {
+        'total': total, 'per_sym': dict(per_sym), 'sells': sells,
+        'n': len(sells), 'wins': len(wins), 'losses': len(losses),
+        'gross_win': sum(s['pnl'] for s in wins), 'gross_loss': -sum(s['pnl'] for s in losses),
+        'unmatched_qty': unmatched_qty,
+    }
+
+def _alpaca_statement_data(force=False):
+    with _alpaca_stmt_lock:
+        c = _alpaca_stmt_cache
+        if (not force) and c['data'] is not None and (time.time() - c['ts']) < ALPACA_STMT_CACHE_SEC:
+            return c['data']
+    d = {'ok': False, 'errors': [], 'at': datetime.now(ET)}
+    try:
+        d['account'] = _alpaca_rest_get("/v2/account")
+    except Exception as e:
+        d['errors'].append(str(e))
+        return d
+    try:
+        d['positions'] = _alpaca_rest_get("/v2/positions") or []
+    except Exception as e:
+        d['positions'] = []
+        d['errors'].append(str(e))
+    try:
+        d['fills'] = _alpaca_activities(("FILL",))
+    except Exception as e:
+        d['fills'] = []
+        d['errors'].append(str(e))
+    try:
+        d['cashflows'] = _alpaca_activities(ALPACA_CASHFLOW_TYPES)
+    except Exception as e:
+        d['cashflows'] = []
+        d['errors'].append(str(e))
+    d['income'] = []
+    for typ in ALPACA_INCOME_TYPES:
+        try:
+            d['income'].extend(_alpaca_activities((typ,), max_pages=20))
+        except Exception:
+            pass
+    d['history'] = None
+    try:
+        d['history'] = _alpaca_rest_get("/v2/account/portfolio/history", {"period": "1A", "timeframe": "1D"})
+    except Exception as e:
+        d['errors'].append(str(e))
+
+    acct = d['account'] or {}
+    def _f(k):
+        try:
+            return float(acct.get(k) or 0)
+        except Exception:
+            return 0.0
+    d['equity'] = _f('equity')
+    d['last_equity'] = _f('last_equity')
+    d['cash'] = _f('cash')
+    d['buying_power'] = _f('buying_power')
+    d['long_mv'] = _f('long_market_value')
+    d['unrealized'] = 0.0
+    for p in d['positions']:
+        try:
+            d['unrealized'] += float(p.get('unrealized_pl') or 0)
+        except Exception:
+            pass
+    d['fifo'] = _alpaca_fifo_realized(d['fills'])
+    flows = []
+    for a in d['cashflows']:
+        dt = _act_dt_et(a)
+        if dt is not None:
+            flows.append((dt.date(), _act_amount(a)))
+    d['flows'] = flows
+    d['net_flows_all'] = sum(a for _, a in flows)
+    d['dividends'] = sum(_act_amount(a) for a in d['income'] if str(a.get('activity_type', '')).startswith('DIV'))
+    d['interest'] = sum(_act_amount(a) for a in d['income'] if str(a.get('activity_type', '')) == 'INT')
+    d['fees'] = sum(_act_amount(a) for a in d['income'] if str(a.get('activity_type', '')) == 'FEE')
+
+    # الربح/الخسارة الرسمي منذ بداية تاريخ المحفظة المتاح (حتى 12 شهراً) بدون الإيداعات/السحوبات
+    d['start_date'] = None
+    d['start_equity'] = 0.0
+    d['official_pnl'] = None
+    d['official_pct'] = None
+    h = d['history'] or {}
+    try:
+        ts_list = h.get('timestamp') or []
+        eq_list = h.get('equity') or []
+        for ts_v, eq_v in zip(ts_list, eq_list):
+            if eq_v is not None and float(eq_v) > 0:
+                d['start_date'] = datetime.fromtimestamp(int(ts_v), ET).date()
+                d['start_equity'] = float(eq_v)
+                break
+    except Exception:
+        pass
+    if d['start_date'] is not None and d['equity'] > 0:
+        flows_after = sum(a for (fd, a) in flows if fd > d['start_date'])
+        base = d['start_equity'] + max(0.0, flows_after)
+        d['flows_after_start'] = flows_after
+        d['official_pnl'] = d['equity'] - d['start_equity'] - flows_after
+        d['official_pct'] = (d['official_pnl'] / base * 100.0) if base > 0 else None
+    d['ok'] = True
+    with _alpaca_stmt_lock:
+        _alpaca_stmt_cache['ts'] = time.time()
+        _alpaca_stmt_cache['data'] = d
+    return d
+
+def _alpaca_cashflows_list():
+    """[(تاريخ, مبلغ)] للإيداعات (+) والسحوبات (-) من Alpaca  لاستبعادها من العائد وأقصى هبوط."""
+    try:
+        d = _alpaca_statement_data()
+        return list(d.get('flows') or []) if d.get('ok') else []
+    except Exception:
+        return []
+
+def _alpaca_official_line():
+    """سطر مختصر في أعلى لوحة الأداء المثبتة: أرقام Alpaca الرسمية."""
+    try:
+        d = _alpaca_statement_data()
+        if not d.get('ok'):
+            return "🏦 <b>Alpaca الرسمي:</b> تعذّر السحب الآن"
+        pnl_txt = ""
+        if d.get('official_pnl') is not None:
+            pct = d.get('official_pct')
+            pct_txt = f" ({pct:+.2f}%)" if pct is not None else ""
+            pnl_txt = f" | ربح/خسارة منذ {d['start_date']}: <b>${d['official_pnl']:+,.2f}{pct_txt}</b>"
+        return (f"🏦 <b>Alpaca الرسمي:</b> ${d['equity']:,.2f}{pnl_txt} | "
+                f"محقق ${d['fifo']['total']:+,.2f} | عائم ${d['unrealized']:+,.2f} (أمر 5 للكشف)")
+    except Exception:
+        return "🏦 <b>Alpaca الرسمي:</b> تعذّر السحب الآن"
+
+def _alpaca_official_block_lines():
+    """كتلة الأرقام الرسمية في التقرير الفوري (أمر 1)."""
+    d = _alpaca_statement_data()
+    if not d.get('ok'):
+        return ["", "⚠️ <b>تعذّر سحب أرقام Alpaca الرسمية الآن</b>"]
+    fifo = d['fifo']
+    L = ["", "🏦 <b>الأرقام الرسمية من Alpaca (المرجع الوحيد)</b>"]
+    L.append(f"   قيمة الحساب ${d['equity']:,.2f} | كاش ${d['cash']:,.2f} | قيمة المراكز ${d['long_mv']:,.2f}")
+    if d.get('official_pnl') is not None:
+        pct = d.get('official_pct')
+        L.append(f"   ربح/خسارة منذ {d['start_date']} (بدون الإيداعات/السحوبات): <b>${d['official_pnl']:+,.2f}</b>"
+                 + (f" ({pct:+.2f}%)" if pct is not None else ""))
+    L.append(f"   محقق (من تنفيذات Alpaca FIFO): ${fifo['total']:+,.2f} | عائم (مراكز Alpaca): ${d['unrealized']:+,.2f}")
+    L.append(f"   عمليات بيع: {fifo['n']} (✅ {fifo['wins']} / ❌ {fifo['losses']})")
+    return L
+
+def build_alpaca_statement_text(d):
+    if not d.get('ok'):
+        return ("🏦 <b>كشف Alpaca الرسمي</b>\n⚠️ تعذّر الاتصال بـ Alpaca الآن: "
+                + _h("; ".join(d.get('errors') or [])[:300]))
+    acct = d['account'] or {}
+    num = str(acct.get('account_number') or '')
+    num_masked = ("****" + num[-4:]) if len(num) >= 4 else (num or "-")
+    fifo = d['fifo']
+    L = [
+        f"🏦 <b>كشف حساب Alpaca الرسمي  {_h(MODE_TAG)}</b>",
+        f"🕒 {d['at'].strftime('%Y-%m-%d %H:%M ET')} | الحساب {_h(num_masked)} | الحالة {_h(acct.get('status') or '-')} | {_h(acct.get('currency') or 'USD')}",
+        "",
+        "<b>💰 الحساب الآن</b>",
+        f"   قيمة الحساب (Equity): <b>${d['equity']:,.2f}</b>",
+        f"   الكاش: ${d['cash']:,.2f} | القوة الشرائية: ${d['buying_power']:,.2f}",
+        f"   قيمة المراكز المفتوحة: ${d['long_mv']:,.2f}",
+        f"   تغيّر اليوم (Equity مقابل إغلاق أمس): ${d['equity'] - d['last_equity']:+,.2f}",
+        "",
+        "<b>📈 الأداء</b>",
+    ]
+    if d.get('official_pnl') is not None:
+        pct = d.get('official_pct')
+        L.append(f"   ربح/خسارة منذ {d['start_date']}: <b>${d['official_pnl']:+,.2f}</b>"
+                 + (f" ({pct:+.2f}%)" if pct is not None else ""))
+        L.append(f"   (قيمة البداية ${d['start_equity']:,.2f} | إيداعات/سحوبات بعدها ${d.get('flows_after_start', 0.0):+,.2f}  مستبعدة من الربح)")
+    else:
+        L.append("   ربح/خسارة الفترة: تاريخ المحفظة غير متاح من Alpaca الآن")
+    pf = (fifo['gross_win'] / fifo['gross_loss']) if fifo['gross_loss'] > 0 else None
+    L.append(f"   المحقق (من تنفيذات Alpaca بطريقة FIFO): <b>${fifo['total']:+,.2f}</b>")
+    L.append(f"   عمليات بيع: {fifo['n']} | ✅ {fifo['wins']} | ❌ {fifo['losses']}"
+             + (f" | معامل الربح {pf:.2f}" if pf is not None else ""))
+    L.append(f"   العائم (المراكز المفتوحة في Alpaca): ${d['unrealized']:+,.2f}")
+    L.append(f"   توزيعات ${d['dividends']:+,.2f} | فوائد ${d['interest']:+,.2f} | رسوم ${d['fees']:+,.2f}")
+    L.append(f"   صافي كل الإيداعات/السحوبات: ${d['net_flows_all']:+,.2f}")
+    if fifo['unmatched_qty'] > 1e-6:
+        L.append(f"   ⚠️ كمية مباعة بدون شراء مسجل في التنفيذات ({fifo['unmatched_qty']:.4f} سهم)  غير محسوبة في المحقق")
+    L.append("")
+    pos = d.get('positions') or []
+    L.append(f"<b>📂 المراكز المفتوحة في Alpaca: {len(pos)}</b>")
+    for p in pos[:25]:
+        try:
+            upl = float(p.get('unrealized_pl') or 0)
+            uplpc = float(p.get('unrealized_plpc') or 0) * 100.0
+            em = "🟢" if upl >= 0 else "🔴"
+            L.append(f"   {em} <b>{_h(p.get('symbol'))}</b>: {float(p.get('qty') or 0):g} @ {float(p.get('avg_entry_price') or 0):.2f} ➜ "
+                     f"{float(p.get('current_price') or 0):.2f} | ${upl:+,.2f} ({uplpc:+.2f}%)")
+        except Exception:
+            pass
+    if len(pos) > 25:
+        L.append(f"   … و {len(pos) - 25} مراكز أخرى")
+    L.append("")
+    fills = sorted(d.get('fills') or [], key=lambda a: str(a.get('transaction_time') or ''), reverse=True)
+    L.append(f"<b>🧾 آخر التنفيذات الفعلية ({min(10, len(fills))} من {len(fills)})</b>")
+    for f in fills[:10]:
+        dt = _act_dt_et(f)
+        side = str(f.get('side') or '').lower()
+        side_ar = "شراء" if side == 'buy' else "بيع"
+        try:
+            L.append(f"   {dt.strftime('%m-%d %H:%M') if dt else '-'} | {side_ar} <b>{_h(f.get('symbol'))}</b> "
+                     f"{float(f.get('qty') or 0):g} @ {float(f.get('price') or 0):.4f}")
+        except Exception:
+            pass
+    L.append("")
+    L.append("<i>كل الأرقام أعلاه مسحوبة مباشرة من Alpaca API وليست من حسابات البوت. ملف CSV المرفق فيه كل التنفيذات "
+             "والإيداعات/السحوبات. المستند القانوني الرسمي للمستثمر: الكشوفات الشهرية وتأكيدات التداول من لوحة Alpaca (Documents).</i>")
+    if d.get('errors'):
+        L.append("⚠️ " + _h("; ".join(d['errors'])[:200]))
+    return "\n".join(L)
+
+def _write_alpaca_statement_csv(d, path=ALPACA_STMT_CSV_FILE):
+    import csv as _csv_mod
+    rows = []
+    for f in d.get('fills') or []:
+        dt = _act_dt_et(f)
+        try:
+            q = float(f.get('qty') or 0)
+            px = float(f.get('price') or 0)
+        except Exception:
+            q, px = 0.0, 0.0
+        side = str(f.get('side') or '').lower()
+        amt = (-q * px) if side == 'buy' else (q * px)
+        rows.append([dt.strftime('%Y-%m-%d %H:%M:%S') if dt else '', 'FILL', f.get('symbol') or '', side,
+                     f"{q:g}", f"{px:.4f}", f"{amt:.2f}", f.get('order_id') or '', f.get('id') or ''])
+    for a in (d.get('cashflows') or []) + (d.get('income') or []):
+        dt = _act_dt_et(a)
+        rows.append([dt.strftime('%Y-%m-%d') if dt else '', a.get('activity_type') or '', a.get('symbol') or '', '',
+                     str(a.get('qty') or ''), str(a.get('per_share_amount') or ''), f"{_act_amount(a):.2f}",
+                     a.get('description') or '', a.get('id') or ''])
+    rows.sort(key=lambda r: r[0])
+    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+        w = _csv_mod.writer(fh)
+        w.writerow(["datetime_et", "type", "symbol", "side", "qty", "price", "amount_usd", "order_id_or_desc", "activity_id"])
+        w.writerows(rows)
+        w.writerow([])
+        w.writerow(["# source", f"Alpaca API ({'LIVE' if IS_LIVE else 'PAPER'})", d['at'].strftime('%Y-%m-%d %H:%M ET')])
+        w.writerow(["# equity", f"{d.get('equity', 0):.2f}"])
+        w.writerow(["# realized_fifo", f"{d['fifo']['total']:.2f}"])
+        w.writerow(["# unrealized", f"{d.get('unrealized', 0):.2f}"])
+        if d.get('official_pnl') is not None:
+            w.writerow(["# pnl_since", str(d['start_date']), f"{d['official_pnl']:.2f}"])
+    return path
+
+def _send_telegram_document(file_path, caption="", parse_mode="HTML", disable_notification=True):
+    if not SIGNAL_CARD_ENABLED or not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return False
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendDocument"
+        data = {
+            "chat_id": TELEGRAM_CHAT_ID,
+            "caption": str(caption or "")[:1000],
+            "disable_notification": "true" if disable_notification else "false",
+        }
+        if parse_mode:
+            data["parse_mode"] = parse_mode
+        with open(file_path, "rb") as fh:
+            r = requests.post(url, data=data, files={"document": (os.path.basename(file_path), fh)}, timeout=60)
+        if r.status_code != 200:
+            print(f"   ⚠️ Telegram sendDocument {r.status_code}: {r.text[:150]}")
+            return False
+        return True
+    except Exception as e:
+        print(f"   ⚠️ Telegram sendDocument: {e}")
+        return False
+
+def send_alpaca_statement():
+    try:
+        d = _alpaca_statement_data(force=True)
+        send_telegram(build_alpaca_statement_text(d), disable_notification=True)
+        if d.get('ok'):
+            p = _write_alpaca_statement_csv(d)
+            _send_telegram_document(
+                p, caption=f"🧾 كشف Alpaca الكامل (كل التنفيذات والإيداعات/السحوبات)  {_h(MODE_TAG)}"
+            )
+    except Exception as e:
+        print(f"   ⚠️ alpaca statement: {e}")
+        try:
+            send_telegram(f"⚠️ تعذّر إعداد كشف Alpaca: {_h(str(e)[:200])}", disable_notification=True)
+        except Exception:
+            pass
+
+
 def _bot_gauge_from(closed_items, open_items):
     """قوة البوت: صافي الربح الموزون بالدولار من آخر 20 صفقة مغلقة + المفتوحة (-1 ضعيف جداً .. +1 قوي جداً).
     score = (إجمالي الأرباح − إجمالي الخسائر) / (الأرباح + الخسائر)  لا يخدعه كثرة الرابحات الصغيرة."""
@@ -2944,6 +3482,10 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
         qqq0 = next((float(s[3]) for s in snaps if s[3] and float(s[3]) > 0), None)
         peak_eq = eq0
         last_valid_qqq = qqq0
+        # الإيداع/السحب ليس ربحاً ولا خسارة: نطرح صافي التدفقات النقدية من Alpaca بعد أول لقطة
+        _flows = _alpaca_cashflows_list()
+        _t0 = _to_et(snaps[0][0]) or datetime.fromtimestamp(float(snaps[0][1] or time.time()), ET)
+        _t0_date = _t0.date()
         for ts_s, ts_ep, eq_v, q_v in snaps:
             eq_v = float(eq_v or 0)
             if eq_v <= 0 or eq0 <= 0:
@@ -2951,13 +3493,15 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
             dt = _to_et(ts_s) or datetime.fromtimestamp(float(ts_ep or time.time()), ET)
             if q_v and float(q_v) > 0:
                 last_valid_qqq = float(q_v)
-            peak_eq = max(peak_eq, eq_v)
-            dd = (eq_v / peak_eq - 1.0) * 100.0 if peak_eq > 0 else 0.0
+            _adj = sum(a for (fd, a) in _flows if _t0_date < fd <= dt.date())
+            eq_perf = eq_v - _adj
+            peak_eq = max(peak_eq, eq_perf)
+            dd = (eq_perf / peak_eq - 1.0) * 100.0 if peak_eq > 0 else 0.0
             max_dd_pct = min(max_dd_pct, dd)
             cur_dd_pct = dd
             times.append(dt)
             eq_vals.append(eq_v)
-            bot_pct_series.append((eq_v / eq0 - 1.0) * 100.0)
+            bot_pct_series.append((eq_perf / eq0 - 1.0) * 100.0)
             if qqq0 and last_valid_qqq:
                 qqq_pct_series.append((last_valid_qqq / qqq0 - 1.0) * 100.0)
             else:
@@ -3685,6 +4229,7 @@ def _build_pinned_tab_caption(d, view="main", page=0, confirm_close_sym=None):
         lines = [
             f"📊 <b>مؤشر الأداء الحقيقي  {_h(MODE_TAG)}</b>",
             f"🕒 آخر تحديث: {upd}",
+            _alpaca_official_line(),
             "",
             f"💰 <b>المحفظة:</b> ${acct['equity']:,.2f} | كاش متاح: ${acct['settled_cash']:,.2f} | احتياطي: ${acct['reserve']:,.2f} | T+1: ${acct['unsettled_t1']:,.2f}",
             f"📈 <b>العائد مع الزمن:</b> المحفظة {ser['port_ret_pct']:+.2f}% | QQQ {ser['qqq_ret_pct']:+.2f}% | أقصى هبوط: {ser['max_dd_pct']:.2f}%",
@@ -6648,6 +7193,7 @@ def _reset_stage1_profit_lock_on_below_entry(ticker, t, price):
         return True
     return False
 
+@_with_trade_lock(timeout=60)
 def _bar_close_exit_check(ticker, t, prev_close):
     atr = t.get('atr') or 0
     if atr <= 0: return False
@@ -6819,6 +7365,7 @@ def _get_bundle_cached(ticker, max_items=8, ttl=300):
     except Exception:
         return c['bundle'] if c else None
 
+@_with_trade_lock()
 def _check_news_exit(ticker, t):
     if t.get('qty_remaining', 0) <= 0 or t.get('bars_held', 0) < GRACE_PERIOD_BARS:
         return False
@@ -8217,8 +8764,10 @@ def _check_watchlist_entry_locked(sym):
                 profit_mode=(info or {}).get('profit_mode')
             )
             print(f"   ✅ confluence EXEC {sym} @ {entry_actual:.4f} | ATR={atr_val:.4f} | SEC={_resolve_unified_sector(sym)} | MODE={(info or {}).get('profit_mode')} | ticket={ticket}")
-            try: _nbf_on_old_exec(sym, entry_actual, ticket, info, tp_price, atr_val)
-            except Exception as _e: print(f"   ⚠️ nbf_on_old_exec: {_e}")
+            try:
+                _dlog(sym, 'EXECUTED', f"دخول على النزلة | هدف {_f2(tp_price)} | ATR {_f2(atr_val)} | {(info or {}).get('profit_mode', '')}",
+                      'entry', entry_actual)
+            except Exception as _e: print(f"   ⚠️ decision log exec: {_e}")
             _remove_from_all_pipelines(sym, "executed_ok")
             return
         else:
@@ -8550,13 +9099,11 @@ def run_ai_morning_filter_once():
     print(f"   ✅ [AI Morning] اكتملت خطة اليوم ({len(ordered)} سهم) وتحدّثت لوحة تيليجرام")
     return True
 # ==============================================================================
-# v019.28  سجل القرارات (CSV) + الدخول الاحتياطي على الشمعة التالية + رؤية تيليجرام موسّعة
+# v019.28  سجل القرارات (CSV) + رؤية تيليجرام موسّعة
 # لا يغيّر شروط الإشارة ولا الخروج ولا الوقف ولا جني الأرباح إطلاقاً.
 # ==============================================================================
 import csv as _csv
 
-NEXT_BAR_FALLBACK_ENABLED    = False   # معطّل: مسار الشراء قبل الإغلاق اتحذف نهائياً
-NEXT_BAR_FALLBACK_ON_FILTERS = False   # True = حتى المستبعدين بفلاتر الجودة (SMA50/مطاردة/قمة/حجم/مدى) يدخلون احتياطياً
 DECISION_LOG_FILE            = f"bot_decisions_log_{MODE_SUFFIX}.csv"
 DECISION_LOG_DASH_ROWS       = 10      # عدد الأسطر في تبويب السجل بالرسالة المثبتة
 TG_VISIBILITY_ENABLED        = True    # رسائل تيليجرام الإضافية (احتياطي/إسقاط/ملخص اليوم)
@@ -8587,7 +9134,7 @@ _REASON_EN_RULES = [
     (r"ارتباط|correl", "CORRELATION BLOCK"),
     (r"حجبه الذكاء|veto|حد الذكاء", "AI VETO"),
     (r"مرفوض منك|user_rej", "REJECTED BY USER"),
-    (r"اختفت الإشارة|no_signal", "SIGNAL GONE AT 15:55"),
+    (r"اختفت الإشارة|no_signal", "SIGNAL GONE"),
     (r"لم يُعالج|انتهى الوقت|time_window", "TIME WINDOW ENDED"),
     (r"أخبار|أساسيات|news|fundament|pre_entry_check|preclose_check", "NEWS/FUNDAMENTAL BLOCK"),
     (r"below_or_falling_sma50", "SMA50 FILTER"),
@@ -8605,7 +9152,7 @@ _REASON_EN_RULES = [
 ]
 
 _STATUS_EN = {
-    'PREPARED': 'READY FOR 15:55 BUY', 'EXECUTED': 'BOUGHT', 'EXECUTED_NEXT_BAR': 'BOUGHT (NEXT BAR)',
+    'PREPARED': 'READY FOR DIP ENTRY', 'EXECUTED': 'BOUGHT', 'EXECUTED_NEXT_BAR': 'BOUGHT (NEXT BAR)',
     'FALLBACK_EXECUTED': 'BOUGHT (NEXT-BAR FALLBACK)', 'NO_CANDIDATES': 'NO CANDIDATES TODAY',
     'MISSED_WINDOW': 'BOT NOT RUNNING 15:30-15:55', 'NO_PREP': 'MARKET CLOSED AT PREP TIME',
     'FALLBACK_EXPIRED': 'NEXT-BAR WINDOW ENDED',
@@ -8691,152 +9238,9 @@ def _tg_vis(msg, silent=True):
     except Exception as e:
         print(f"   ⚠️ tg visibility: {e}")
 
-# ─── حالة الدخول الاحتياطي على الشمعة التالية (محفوظة في قاعدة البيانات عشان تعيش بعد إعادة التشغيل) ───
-_nbf_lock = threading.RLock()
-_nbf_cache = None
-
-def _nbf_state():
-    global _nbf_cache
-    with _nbf_lock:
-        if _nbf_cache is None:
-            try:
-                _nbf_cache = json.loads(_kv_get("nbf_fallback") or "{}")
-                if not isinstance(_nbf_cache, dict):
-                    _nbf_cache = {}
-            except Exception:
-                _nbf_cache = {}
-        return _nbf_cache
-
-def _nbf_save():
-    with _nbf_lock:
-        try:
-            _kv_set("nbf_fallback", json.dumps(_nbf_state(), ensure_ascii=False))
-        except Exception:
-            pass
-
-def _nbf_next_session_date(d):
-    n = d
-    for _ in range(10):
-        n = n + timedelta(days=1)
-        try:
-            if n.weekday() < 5 and is_trading_day_safe(n):
-                return n
-        except Exception:
-            if n.weekday() < 5:
-                return n
-    return d + timedelta(days=1)
-
-def _nbf_register(sym, reason, price=None):
-    """يسجّل السهم للدخول الاحتياطي بالطريقة القديمة (v14) في الشمعة التالية. يرجع True لو اتسجّل."""
-    try:
-        if not NEXT_BAR_FALLBACK_ENABLED or _is_crypto(sym):
-            return False
-        if sym in open_trades or sym not in watchlist:
-            return False
-        today = datetime.now(ET).date()
-        nxt = _nbf_next_session_date(today)
-        with _nbf_lock:
-            _nbf_state()[sym] = {
-                'signal_date': today.isoformat(), 'valid_until': nxt.isoformat(),
-                'reason': re.sub(r"\s+", " ", _plain(str(reason)))[:160],
-                'price': float(price) if price else None, 'ts': datetime.now(ET).isoformat(),
-            }
-            _nbf_save()
-        return True
-    except Exception as e:
-        print(f"   ⚠️ nbf register {sym}: {e}")
-        return False
-
-def _nbf_peek(sym):
-    with _nbf_lock:
-        ent = _nbf_state().get(sym)
-        return dict(ent) if ent else None
-
-def _nbf_pop(sym):
-    with _nbf_lock:
-        ent = _nbf_state().pop(sym, None)
-        if ent is not None:
-            _nbf_save()
-        return ent
-
-def _nbf_active(sym):
-    """مسموح للمسار القديم يدخل السهم؟ فقط من أول جلسة بعد يوم الإشارة وحتى نهاية الجلسة التالية."""
-    ent = _nbf_peek(sym)
-    if not ent:
-        return False
-    try:
-        now = datetime.now(ET)
-        today = now.date()
-        sd = datetime.strptime(ent['signal_date'], "%Y-%m-%d").date()
-        vu = datetime.strptime(ent['valid_until'], "%Y-%m-%d").date()
-        if today <= sd:
-            return False
-        if today > vu:
-            return False
-        if today == vu and now.hour >= 16:
-            return False
-        return True
-    except Exception:
-        return False
-
-def _nbf_housekeeping(now=None):
-    """يُنهي الاحتياطي المنتهي ويبلّغ (سجل + تيليجرام). يُستدعى كل 5 ثوانٍ من دورة الإغلاق."""
-    now = now or datetime.now(ET)
-    today = now.date()
-    gone = []
-    with _nbf_lock:
-        st = _nbf_state()
-        for sym, ent in list(st.items()):
-            try:
-                vu = datetime.strptime(ent['valid_until'], "%Y-%m-%d").date()
-            except Exception:
-                vu = today - timedelta(days=1)
-            if sym in open_trades:
-                st.pop(sym, None)
-                continue
-            if today > vu or (today == vu and now.hour >= 16):
-                gone.append((sym, ent))
-                st.pop(sym, None)
-        if gone:
-            _nbf_save()
-    for sym, ent in gone:
-        _dlog(sym, 'FALLBACK_EXPIRED', f"انتهت فرصة الدخول على الشمعة التالية دون تنفيذ (سبب التخطي الأصلي: {ent.get('reason', '')})", 'nextbar')
-    if gone:
-        _tg_vis("⌛ <b>انتهى الدخول الاحتياطي دون تنفيذ:</b>\n" + "\n".join(
-            f" <b>{_h(s)}</b>  {_h(safe_truncate(e.get('reason', ''), 90))}" for s, e in gone))
-
-def _nbf_on_removed(sym, reason):
-    """ربط داخل _remove_from_all_pipelines: لو السهم محجوز احتياطياً وسقط من المسار لسبب غير التنفيذ."""
-    r = str(reason or "")
-    if r in ("executed_ok", "already_fired_or_open") or sym in open_trades:
-        _nbf_pop(sym)
-        return
-    ent = _nbf_pop(sym)
-    if not ent:
-        return
-    _dlog(sym, 'FALLBACK_DROPPED', f"سقط من المراقبة قبل الدخول الاحتياطي: {r}", 'nextbar')
-    _tg_vis(f"🗑️ <b>{_h(sym)}</b>  الدخول الاحتياطي اتلغى: {_h(safe_truncate(r, 120))}\n"
-            f"<i>(تخطي أصلي: {_h(safe_truncate(ent.get('reason', ''), 80))})</i>")
-
 def _dlog_reject(sym, reason, stage, price):
     """ربط داخل _reject_entry: كل رفض نهائي يتسجل بسببه."""
-    ent = _nbf_pop(sym)
-    if ent:
-        _dlog(sym, 'FALLBACK_SKIPPED', f"{stage}: {reason}", 'nextbar', price)
-        _tg_vis(f"⏭️ <b>{_h(sym)}</b>  الدخول الاحتياطي على الشمعة التالية اتخطى: {_h(stage)}  {_h(safe_truncate(str(reason), 120))}")
-    else:
-        _dlog(sym, 'SKIPPED', f"{stage}: {reason}", stage, price)
-
-def _nbf_on_old_exec(sym, entry, ticket, info, tp, atr):
-    """ربط داخل المسار القديم: عند نجاح الدخول على الشمعة التالية."""
-    ent = _nbf_pop(sym)
-    status = 'FALLBACK_EXECUTED' if ent else 'EXECUTED_NEXT_BAR'
-    sec = _resolve_unified_sector(sym)
-    _dlog(sym, status, f"دخول بالطريقة القديمة على الشمعة التالية | هدف {_f2(tp)} | ATR {_f2(atr)}", 'nextbar', entry)
-    extra = f"\n<i>ما اتنفّذش 15:55 ({_h(safe_truncate((ent or {}).get('reason', ''), 90))}) والإشارة ثبتت عند الإغلاق.</i>" if ent else ""
-    _tg_vis(f"✅ <b>{_h(MODE_TAG)} دخول على الشمعة التالية</b>\n"
-            f"<b>{_h(sym)}</b> [{_h(sec)}] @ {_f2(entry)} | هدف {_f2(tp)} | ATR {_f2(atr)} | {_h(str((info or {}).get('profit_mode', '')))}{extra}",
-            silent=False)
+    _dlog(sym, 'SKIPPED', f"{stage}: {reason}", stage, price)
 
 def _send_log_text(n=15):
     rows = list(reversed(_dlog_tail(n)))
@@ -8869,10 +9273,6 @@ def _send_eod_summary(day=None):
         lines.append(f"⏭️ <b>{_h(r['symbol'])}</b>  {_h(safe_truncate(r.get('reason', ''), 100))}")
     for r in exl[:12]:
         lines.append(f"🚫 <b>{_h(r['symbol'])}</b>  {_h(safe_truncate(r.get('reason', ''), 100))}")
-    with _nbf_lock:
-        pend = [(s, e) for s, e in _nbf_state().items() if e.get('signal_date') == day.isoformat()]
-    if pend:
-        lines.append("↪️ <b>احتياطي للشمعة التالية:</b> " + "، ".join(_h(s) for s, _ in pend))
     lines.append("<i>اكتب 4 أو /log لعرض آخر 15 سطر من السجل.</i>")
     send_telegram("\n".join(lines), disable_notification=True)
 
@@ -9003,9 +9403,8 @@ def _lookup_manual_exit_price(sym, t):
         orders = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.CLOSED, symbols=q_syms, limit=10))
         entry_dt = None
         try:
-            edt = datetime.fromisoformat(str(t.get('entry_time') or ''))
-            if edt.tzinfo is None: edt = edt.replace(tzinfo=ET)
-            entry_dt = edt.astimezone(timezone.utc)
+            edt = _entry_dt_et(t.get('entry_time'))
+            entry_dt = edt.astimezone(timezone.utc) if edt else None
         except Exception:
             entry_dt = None
         for o in (orders or []):
@@ -9021,9 +9420,12 @@ def _lookup_manual_exit_price(sym, t):
                     except Exception:
                         pass
                 avg_px = getattr(o, 'filled_avg_price', None)
-                if avg_px: return float(avg_px)
+                if avg_px:
+                    t['_exit_px_estimated'] = False
+                    return float(avg_px)
     except Exception:
         pass
+    t['_exit_px_estimated'] = True
     px = _get_latest_price(sym)
     if px and px > 0: return float(px)
     return float(t.get('last_price') or t.get('last_bar_close') or t.get('entry') or 0.0)
@@ -9049,29 +9451,38 @@ def sync_closed_positions_from_alpaca():
         if sym in live_syms:
             _missing_pos_strikes.pop(sym, None)
             continue
-        with _trades_lock:
-            t = open_trades.get(sym)
-            if not t or t.get('_closing_manual'): continue
-            try:
-                edt = datetime.fromisoformat(str(t.get('entry_time') or ''))
-                if (datetime.now() - edt.replace(tzinfo=None)).total_seconds() < 30:
+        _sync_lk = _trade_lock(sym)
+        if not _sync_lk.acquire(blocking=False):
+            continue
+        try:
+            with _trades_lock:
+                t = open_trades.get(sym)
+                if not t or t.get('_closing_manual'): continue
+                try:
+                    edt = _entry_dt_et(t.get('entry_time'))
+                    if edt and (datetime.now(ET) - edt).total_seconds() < 30:
+                        continue
+                except Exception:
+                    pass
+                strikes = _missing_pos_strikes.get(sym, 0) + 1
+                _missing_pos_strikes[sym] = strikes
+                if strikes < 2:
                     continue
-            except Exception:
-                pass
-            strikes = _missing_pos_strikes.get(sym, 0) + 1
-            _missing_pos_strikes[sym] = strikes
-            if strikes < 2:
-                continue
-            _missing_pos_strikes.pop(sym, None)
-            _cancel_tp_if_any(t)
-            qty_rem = float(t.get('qty_remaining') or 0.0)
-            exit_px = _lookup_manual_exit_price(sym, t)
-            _invalidate_account_cache()
-            _record_unsettled_sale(sym, qty_rem, exit_px)
-            t['qty_remaining'] = 0.0
-            _notify_exit(sym, t, "MANUAL/EXTERNAL CLOSE (Alpaca)", exit_px, qty_rem, True)
-            _cleanup_tp(sym, t.get('trade_id'))
-            print(f"   🔄 [Sync] {sym}: رُصد إغلاق يدوي/خارجي على Alpaca @ {exit_px:.4f} ➔ تحرير مقعد الدخول")
+                _missing_pos_strikes.pop(sym, None)
+                _cancel_tp_if_any(t)
+                qty_rem = float(t.get('qty_remaining') or 0.0)
+                exit_px = _lookup_manual_exit_price(sym, t)
+                _invalidate_account_cache()
+                _record_unsettled_sale(sym, qty_rem, exit_px)
+                t['qty_remaining'] = 0.0
+                _reason_sync = "MANUAL/EXTERNAL CLOSE (Alpaca)"
+                if t.get('_exit_px_estimated'):
+                    _reason_sync += " [سعر تقديري: لم يُعثر على تنفيذ بيع في Alpaca]"
+                _notify_exit(sym, t, _reason_sync, exit_px, qty_rem, True)
+                _cleanup_tp(sym, t.get('trade_id'))
+                print(f"   🔄 [Sync] {sym}: رُصد إغلاق يدوي/خارجي على Alpaca @ {exit_px:.4f} ➔ تحرير مقعد الدخول")
+        finally:
+            _sync_lk.release()
 
 def _is_preclose_guard_window(is_crypto):
     if is_crypto:
@@ -9086,6 +9497,7 @@ def _is_preclose_guard_window(is_crypto):
         pass
     return False
 
+@_with_trade_lock()
 def _monitor_single_trade(ticker, t, cached_price=None):
     try:
         if t.get('_closing_manual') or t.get('qty_remaining', 0) <= 0: return
@@ -9151,13 +9563,14 @@ def start_trade_monitor(interval_sec=10):
                     _monitor_single_trade(ticker, t, cached_price=pos_prices.get(ticker))
     threading.Thread(target=loop, daemon=True).start()
 
+@_with_trade_lock()
 def check_time_stop(ticker, price=0.0):
     if not TIME_STOP_ENABLED: return False   # الوقف الزمني ملغي
     t = open_trades.get(ticker)
     if not t or t.get('_closing_manual') or t.get('profit_lock_active'): return False
     if t.get('bars_held', 0) < GRACE_PERIOD_BARS: return False
     if t.get('rule2_triggered') or t['qty_remaining'] < 2: return False
-    try: days_held = (datetime.now() - datetime.fromisoformat(t['entry_time'])).days
+    try: days_held = (datetime.now(ET) - _entry_dt_et(t['entry_time'])).days
     except Exception: return False
     if days_held < TIME_STOP_DAYS: return False
     if price <= 0:
@@ -9401,7 +9814,7 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
              profit_mode, profit_mode_reason, profit_stage1_sold, profit_stage2_sold,
              sector, notional_at_entry, source, ai_first_target, ai_reason)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-            (ticker, datetime.now().isoformat(), actual_entry, actual_tp, sentiment,
+            (ticker, datetime.now(ET).isoformat(), actual_entry, actual_tp, sentiment,
              'OPEN', str(order.id), fundamental_decision, ticket, atr_val,
              filled_qty, filled_qty, 0, 1 if filled_qty < 1 else 0,
              profit_mode, mode_reason, 0, 0,
@@ -9444,7 +9857,7 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
             'trade_id': trade_id, 'ticket': ticket,
             'entry': actual_entry, 'tp': actual_tp, 'atr': atr_val,
             'qty_original': filled_qty, 'qty_remaining': filled_qty,
-            'entry_time': datetime.now().isoformat(),
+            'entry_time': datetime.now(ET).isoformat(),
             'tp_order_id': tp_order_id, 'order_id': str(order.id),
             'bars_held': 0, 'rule2_triggered': False,
             'trailing_active': False, 'trailing_high': actual_entry, 'trailing_stop': 0,
@@ -9541,7 +9954,7 @@ def sync_open_trades_from_alpaca():
                     'trade_id': trade_id, 'ticket': ticket,
                     'entry': avg, 'tp': tp_val, 'atr': atr_val,
                     'qty_original': qo_val, 'qty_remaining': qty,
-                    'entry_time': _r('entry_time', datetime.now().isoformat()),
+                    'entry_time': _r('entry_time', datetime.now(ET).isoformat()),
                     'tp_order_id': None, 'order_id': _r('alpaca_order_id'),
                     'bars_held': int(_r('bars_held', 0) or 0),
                     'rule2_triggered': bool(_r('rule2_triggered', 0)),
