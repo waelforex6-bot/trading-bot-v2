@@ -1,4 +1,8 @@
 # -*- coding: utf-8 -*-
+# v019.34: خزنة READY بزر مستقل + الطريقة 2 للدخول (بعد شمعة بيع حمراء تالية لإشارة لم يدخلها البوت) بنفس إدارة الصفقة + منع الدخول مرتين
+
+# v019.33: خزنة إشارات READY (مراقب) + إشعار الشمعة الحمراء
+
 # v019.32: كشف Alpaca الخالص (الربح = Equity − الإيداعات) + جلب أي بيانات ناقصة + عرض كل مراكز Alpaca في أمر 1 + مسارات ملفات ثابتة
 
 # v019.31: قفل لكل صفقة يمنع البيع/التسجيل المزدوج + إلغاء رسالة الدخول المكررة + حذف بقايا الدخول الاحتياطي (مسار 15:55 الملغي)
@@ -1782,10 +1786,15 @@ def _notify_entry(ticker, ticket, entry_price, qty, tp_price,
     else:
         mode_line = f"\nTP: {tp_price:.4f} ({tp_pct:+.2f}%)"
     ai_line = f"\n🤖 الذكاء الاصطناعي: {_h(safe_truncate(ai_note, 110))}" if ai_note else ""
+    _m = _entry_method_by_ticket.pop(ticket, None)
+    meth_line = ""
+    if _m:
+        _mn = "1 (دخول على النزلة)" if _m[0] == 'M1' else "2 (دخول بعد شمعة بيع حمراء)"
+        meth_line = f"\n🧭 طريقة الدخول: <b>{_mn}</b> | {_h(_m[1])}"
     send_telegram(
         f"🟢 <b>{_h(MODE_TAG)} شراء</b>  <b>{_h(ticker)}</b> [{_h(sec_lbl)}]\n{_h(ticket)}\nسعر الشراء: {entry_price:.4f}\n"
         f"الكمية: {_fmt_qty(qty)} | المبلغ: ${NOTIONAL_PER_TRADE:.2f}{mode_line}{ai_line}\n"
-        f"⚠️ Hard Stop −{int(HARD_STOP_PCT * 100)}%",
+        f"⚠️ Hard Stop −{int(HARD_STOP_PCT * 100)}%{meth_line}",
         disable_notification=True
     )
 
@@ -1953,6 +1962,10 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
     rows.append([
         {"text": lbl_log, "callback_data": "tab:log:0"},
         {"text": "🔄 تحديث فوري الآن", "callback_data": "tab:refresh:0"},
+    ])
+    rows.append([
+        {"text": f"🗂️ خزنة READY ({_rv_count_label()})", "callback_data": "rvault:open"},
+        {"text": "📄 CSV الخزنة", "callback_data": "rvault:csv"},
     ])
     rows.append([
         {"text": "🏦 كشف Alpaca الرسمي (5)", "callback_data": "alpaca_stmt"},
@@ -2321,6 +2334,10 @@ def start_telegram_listener():
                             continue
                         data = str(cq.get("data") or "")
 
+                        if data.startswith("rvault:"):
+                            _rv_handle_callback(cq, data)
+                            continue
+
                         # ─── كشف حساب Alpaca الرسمي ───
                         if data == "alpaca_stmt":
                             _tg_answer_callback(cq.get("id"), "جاري سحب الكشف الرسمي من Alpaca...")
@@ -2457,6 +2474,11 @@ def start_telegram_listener():
                         continue
                     if not _tg_admin_ids():
                         _is_tg_admin(msg)   # أول من يتفاعل يُسجَّل مشرفاً دائماً
+
+                    # 6) رقم 6 -> خزنة إشارات READY
+                    if txt.lower() in ("6", "٦", "/6", "/vault", "/ready", "خزنة", "/خزنة"):
+                        threading.Thread(target=_rv_send_vault_page, args=(0, None), daemon=True).start()
+                        continue
 
                     # 5) رقم 5 -> كشف حساب Alpaca الرسمي (المرجع الوحيد للأرقام)
                     if txt.lower() in ("5", "٥", "/5", "/statement", "/alpaca", "كشف", "/كشف"):
@@ -7943,6 +7965,8 @@ def _fetch_fresh_bars_for_symbol(sym, is_crypto, cached_df=None):
 # PART 10 / 12: WATCHLIST, ROUND-ROBIN SECTORS, EXECUTION & MONITOR
 # ==============================================================================
 def _register_bounce_watch(sym, superatr, signal_close, signal_atr, signal_tp_prelim, signal_bar_date_str):
+    try: _ready_vault_add(sym, signal_bar_date_str, signal_close, signal_atr, source="register")
+    except Exception: pass
     if sym in bounce_watchlist: return
     prev_bar = None
     try:
@@ -8012,6 +8036,7 @@ def _build_origin(sym, via, keep_existing=False):
     return origin
 
 def _lineage_ok(sym):
+    if getattr(_entry_ctx, 'bypass_lineage', False): return True, "m2_vault"
     if not ENTRY_REQUIRE_LINEAGE: return True, "disabled"
     try: _dyn_syms = set(_load_tradable_assets()[0]) if DYNAMIC_UNIVERSE_ENABLED else set()
     except Exception: _dyn_syms = set()
@@ -8813,6 +8838,12 @@ def _check_watchlist_entry_locked(sym):
     if w.get('entry_fired') or sym in open_trades:
         _remove_from_all_pipelines(sym, "already_fired_or_open")
         return
+    try:
+        if _rv_m2_entered_today(sym):
+            _remove_from_all_pipelines(sym, "m2_entered_today")
+            return
+    except Exception:
+        pass
     if is_blacklisted(sym): return
     with _state_lock:
         if sym in (_daily_state.get('user_rejected') or {}):
@@ -8948,6 +8979,7 @@ def _check_watchlist_entry_locked(sym):
         fund_decision = extra['fv']['decision'] if extra else 'PASS'
         news_sentiment = extra.get('news_code', 'N/A') if extra else 'N/A'
         ticket = generate_trade_id(sym)
+        _entry_method_by_ticket[ticket] = ('M1', f"نزلة {DIP_ENTRY_ATR_FRAC} ATR تحت إغلاق شمعة الإشارة {(bounce_watchlist.get(sym) or {}).get('signal_bar_date')}")
         atr_val = st.get('atr_at_entry', w.get('atr', 0))
         tp_price = st.get('tp_price', round(price * (1 + TP_PCT), 4))
         entry_actual = st.get('entry_price', price)
@@ -8962,6 +8994,10 @@ def _check_watchlist_entry_locked(sym):
         if ok_exec:
             w['entry_fired'] = True
             _attach_origin_to_trade(sym, info, signal_bar)
+            try:
+                _rv_tag_trade(sym, info, 'M1', signal_bar)
+                _rv_mark_entered(sym, signal_bar, 'M1', ticket, entry_actual)
+            except Exception as _e: print(f"   ⚠️ rv mark M1: {_e}")
             try:
                 _bridge_diag['stage4']['executed'].append({
                     'sym': sym, 'ts': datetime.now().isoformat(),
@@ -11334,6 +11370,678 @@ def start_scanner_scheduler(interval_sec=None):
     threading.Thread(target=loop, daemon=True).start()
     print(f"   📡 scanner scheduler started (RTH={interval}s | OffHours={SCANNER_OFFHOURS_INTERVAL_SEC}s)")
 
+# ==============================================================================
+# READY SIGNAL VAULT + طريقة الدخول 2  (v019.34)
+# ------------------------------------------------------------------------------
+# - الخزنة: تحفظ كل إشارة READY في سجل JSON ثابت ولا تحذف أي إشارة أبداً.
+#   مدة المراقبة 7 أيام وتتجدد تلقائياً كلما ظهرت الإشارة لنفس السهم.
+# - الطريقة 1 (الموجودة أصلاً): دخول على النزلة في شمعة الإشارة+1 (بلا أي تغيير).
+# - الطريقة 2 (جديدة): إذا لم يدخل البوت بالطريقة 1 وأغلقت الشمعة التالية أقل من
+#   إغلاق شمعة الإشارة (شمعة بيع حمراء) => دخول في الشمعة اللي بعدها (الشمعة 3)،
+#   وتُدار الصفقة بنفس قواعد الطريقة 1 بالضبط (execute_paper_trade + المراقب).
+# - منع الدخول مرتين: حالة m2_state تُحفظ قبل إرسال الأمر + قفل _entry_lock +
+#   فحص open_trades + فحص قاعدة البيانات لأي صفقة على نفس السهم بعد شمعة الإشارة.
+# - كل شيء يظهر في تيليجرام: زر الخزنة، تنبيه الشمعة الحمراء، إشعار الدخول بطريقته.
+# ==============================================================================
+READY_VAULT_ENABLED = True
+READY_VAULT_RETENTION_DAYS = 7          # مدة المراقبة (تتجدد عند ظهور الإشارة من جديد)
+READY_VAULT_POLL_SEC = 30               # كل كم ثانية: التقاط إشارات READY + محاولة الدخول بالطريقة 2
+READY_VAULT_CHECK_SEC = 600             # كل كم ثانية نفحص الشمعة التالية لكل إشارة قيد المراقبة
+M2_ENABLED = True                       # تشغيل/إيقاف الدخول بالطريقة 2
+M2_ENTRY_DELAY_MIN = 5                  # ننتظر كم دقيقة بعد افتتاح جلسة الشمعة 3 قبل الشراء
+M2_MAX_ATTEMPTS = 60                    # أقصى محاولات للفشل المؤقت (سبريد/عدم امتلاء) قبل اعتبارها فائتة
+READY_VAULT_PAGE_SIZE = 15              # عدد الصفوف في كل صفحة داخل تيليجرام
+M1_TAG = 'CONFLUENCE_NEXT_BAR'
+M2_TAG = 'CONFLUENCE_M2_RED_NEXT'
+READY_VAULT_FILE = _stable_path(f"ready_signals_vault_{MODE_SUFFIX}.json")
+READY_VAULT_CSV = _stable_path(f"ready_signals_vault_{MODE_SUFFIX}.csv")
+_ready_vault_lock = threading.RLock()
+_ready_vault = {'records': {}}
+_ready_vault_started = False
+_entry_method_by_ticket = {}
+_entry_ctx = threading.local()
+_rv_m2_precheck = {}
+
+_RV_DEFAULTS = {
+    'status': 'WATCHING', 'last_check': 0, 'next_bar_date': None, 'next_bar_close': None,
+    'alerted_at': None, 'renewals': 0, 'm2_state': None, 'm2_day': None, 'm2_reason': None,
+    'm2_attempts': 0, 'entry_method': None, 'entry_ticket': None, 'entry_price': None, 'entered_at': None,
+}
+
+def _rv_save():
+    """حفظ ذري (ملف مؤقت ثم استبدال) حتى لا يتلف السجل عند انقطاع التشغيل."""
+    try:
+        with _ready_vault_lock:
+            tmp = READY_VAULT_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(_ready_vault, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, READY_VAULT_FILE)
+    except Exception as e:
+        print(f"   ⚠️ ready_vault save: {e}")
+
+def _rv_load():
+    global _ready_vault
+    try:
+        if os.path.exists(READY_VAULT_FILE):
+            with open(READY_VAULT_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and isinstance(d.get('records'), dict):
+                for r in d['records'].values():
+                    for k, v in _RV_DEFAULTS.items():
+                        r.setdefault(k, v)
+                with _ready_vault_lock:
+                    _ready_vault = d
+                return
+    except Exception as e:
+        print(f"   ⚠️ ready_vault load: {e}")
+        try:  # نسخة من الملف التالف بدل فقد البيانات
+            os.replace(READY_VAULT_FILE, READY_VAULT_FILE + f".corrupt_{int(time.time())}")
+        except Exception:
+            pass
+    with _ready_vault_lock:
+        _ready_vault = {'records': {}}
+
+def _rv_key(sym, d):
+    return f"{sym}|{d.isoformat()}"
+
+def _ready_vault_add(sym, signal_bar_date, signal_close, signal_atr=None, source=""):
+    """تسجيل إشارة READY. إن كانت مسجلة (نفس السهم ونفس شمعة الإشارة) نجدد مدتها فقط."""
+    if not READY_VAULT_ENABLED:
+        return False
+    try:
+        d = _parse_date(signal_bar_date)
+        sc = float(signal_close or 0)
+        if d is None or sc <= 0 or not sym:
+            return False
+        key = _rv_key(sym, d)
+        now_ts = time.time()
+        exp = now_ts + READY_VAULT_RETENTION_DAYS * 86400
+        with _ready_vault_lock:
+            recs = _ready_vault['records']
+            r = recs.get(key)
+            if r is None:
+                r = {
+                    'sym': sym, 'signal_bar_date': d.isoformat(), 'signal_close': sc,
+                    'signal_atr': float(signal_atr or 0), 'source': source,
+                    'first_seen': now_ts, 'last_seen': now_ts, 'expires_at': exp,
+                }
+                for k, v in _RV_DEFAULTS.items():
+                    r[k] = v
+                recs[key] = r
+                print(f"   🗂️ READY vault +{sym} | close={sc:.4f} | bar={d} | تحت المراقبة {READY_VAULT_RETENTION_DAYS} أيام")
+            else:
+                r['last_seen'] = now_ts
+                r['expires_at'] = exp
+                r['renewals'] = int(r.get('renewals', 0)) + 1
+                if float(r.get('signal_atr') or 0) <= 0 and float(signal_atr or 0) > 0:
+                    r['signal_atr'] = float(signal_atr)
+                if r.get('status') == 'EXPIRED':
+                    r['status'] = 'WATCHING'
+        _rv_save()
+        return True
+    except Exception as e:
+        print(f"   ⚠️ ready_vault add {sym}: {e}")
+        return False
+
+def _rv_capture_current_ready():
+    """يلتقط الإشارات الجاهزة حالياً من watchlist / bounce_watchlist (قراءة فقط)."""
+    try: items = list(watchlist.items())
+    except Exception: items = []
+    for sym, w in items:
+        try:
+            sa = (w or {}).get('superatr')
+            if sa is None or not getattr(sa, 'confluence_entry_ready', False):
+                continue
+            _ready_vault_add(
+                sym,
+                getattr(sa, 'confluence_entry_bar_date', None) or getattr(sa, 'pending_signal_bar_date', None),
+                getattr(sa, 'pending_entry_price', None),
+                getattr(sa, 'pending_atr', None), source="watchlist")
+        except Exception:
+            pass
+    try: bitems = list(bounce_watchlist.items())
+    except Exception: bitems = []
+    for sym, bw in bitems:
+        try:
+            _ready_vault_add(sym, bw.get('signal_bar_date'), bw.get('signal_close'),
+                             bw.get('signal_atr'), source="bounce_watch")
+        except Exception:
+            pass
+
+def _rv_bar_date(ts, is_crypto):
+    t = pd.to_datetime(ts, utc=True)
+    return t.date() if is_crypto else t.tz_convert('America/New_York').date()
+
+def _rv_next_trading_day(d):
+    x = d
+    for _ in range(10):
+        x = x + timedelta(days=1)
+        try:
+            if x.weekday() < 5 and is_trading_day_safe(x):
+                return x
+        except Exception:
+            if x.weekday() < 5:
+                return x
+    return d + timedelta(days=1)
+
+def _rv_already_traded_since(sym, sig_date):
+    """هل توجد أي صفقة على هذا السهم بعد شمعة الإشارة؟ (مفتوحة أو مغلقة). عند أي خطأ نعتبرها موجودة لمنع التكرار."""
+    try:
+        with _trades_lock:
+            if sym in open_trades:
+                return True
+    except Exception:
+        pass
+    try:
+        conn = sqlite3.connect(DB_NAME, timeout=10)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM trades_audit WHERE ticker=? AND substr(entry_time,1,10) > ?",
+                (sym, sig_date.isoformat())).fetchone()
+        finally:
+            conn.close()
+        return bool(row and row[0] and int(row[0]) > 0)
+    except Exception:
+        return True
+
+def _rv_m2_entered_today(sym):
+    today = datetime.now(ET).date().isoformat()
+    with _ready_vault_lock:
+        for r in _ready_vault['records'].values():
+            if r.get('sym') == sym and r.get('entry_method') == 'M2' and str(r.get('entered_at') or '')[:10] == today:
+                return True
+    return False
+
+def _rv_mark_entered(sym, signal_bar, method, ticket, price):
+    d = _parse_date(signal_bar)
+    if d is None:
+        return
+    key = _rv_key(sym, d)
+    with _ready_vault_lock:
+        r = _ready_vault['records'].get(key)
+    if r is None:
+        _ready_vault_add(sym, d.isoformat(), 0.0001, None, source="entry_hook")
+    with _ready_vault_lock:
+        r = _ready_vault['records'].get(key)
+        if r is None:
+            return
+        r['entry_method'] = method
+        r['entry_ticket'] = ticket
+        r['entry_price'] = float(price or 0)
+        r['entered_at'] = datetime.now(ET).isoformat()
+        if method == 'M2':
+            r['m2_state'] = 'ENTERED'
+        elif r.get('m2_state') in (None, 'PENDING'):
+            r['m2_state'] = 'SKIPPED'
+            r['m2_reason'] = 'دخل بالطريقة 1'
+    _rv_save()
+
+def _rv_tag_trade(sym, info, method, signal_bar):
+    """يوسم الصفقة بطريقة دخولها (داخل origin_json) لتظهر في التقارير."""
+    try:
+        with _trades_lock:
+            t = open_trades.get(sym)
+            if t is not None:
+                o = dict(t.get('origin') or {})
+                o['entry_method'] = method
+                o['signal_bar'] = str(signal_bar)
+                t['origin'] = o
+                t['entry_method'] = method
+        tid = (info or {}).get('trade_id')
+        if tid:
+            conn = sqlite3.connect(DB_NAME, timeout=10)
+            try:
+                row = conn.execute("SELECT origin_json FROM trades_audit WHERE trade_id=?", (tid,)).fetchone()
+                o = {}
+                try: o = json.loads(row[0]) if row and row[0] else {}
+                except Exception: o = {}
+                o['entry_method'] = method
+                o['signal_bar'] = str(signal_bar)
+                conn.execute("UPDATE trades_audit SET origin_json=? WHERE trade_id=?",
+                             (json.dumps(o, ensure_ascii=False, default=str), tid))
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as e:
+        print(f"   ⚠️ rv_tag_trade {sym}: {e}")
+
+def _rv_evaluate(key):
+    """يفحص الشمعة التالية المكتملة بعد شمعة الإشارة. شمعة بيع = إغلاقها أقل من إغلاق شمعة الإشارة."""
+    with _ready_vault_lock:
+        r = dict(_ready_vault['records'].get(key) or {})
+    if not r or r.get('status') != 'WATCHING':
+        return
+    sym = r['sym']
+    is_crypto = _is_crypto(sym)
+    sig_date = _parse_date(r['signal_bar_date'])
+    if sig_date is None:
+        return
+    try:
+        if not (_expected_bar_date(is_crypto) > sig_date):
+            return   # الشمعة التالية لم تكتمل بعد
+    except Exception:
+        pass
+    df, fstatus, _src = _fetch_fresh_bars_for_symbol(sym, is_crypto)
+    if df is None or getattr(df, 'empty', True) or fstatus != "ok":
+        return
+    nxt = None
+    for _, row in df.sort_values('timestamp').iterrows():
+        bd = _rv_bar_date(row['timestamp'], is_crypto)
+        if bd > sig_date:
+            nxt = (bd, float(row['close']))
+            break
+    if nxt is None:
+        return
+    nb_date, nb_close = nxt
+    sc = float(r['signal_close'])
+    is_red = nb_close < sc
+    m2_line = ""
+    with _ready_vault_lock:
+        rec = _ready_vault['records'].get(key)
+        if not rec or rec.get('status') != 'WATCHING':
+            return
+        rec['next_bar_date'] = nb_date.isoformat()
+        rec['next_bar_close'] = nb_close
+        rec['status'] = 'RED_ALERTED' if is_red else 'GREEN_OK'
+        if is_red:
+            rec['alerted_at'] = time.time()
+            entered_m1 = (rec.get('entry_method') == 'M1') or _rv_already_traded_since(sym, sig_date)
+            if entered_m1:
+                rec['m2_state'] = 'SKIPPED'
+                rec['m2_reason'] = 'البوت دخلها بالفعل (الطريقة 1)'
+                m2_line = "ℹ️ البوت دخل هذه الإشارة بالطريقة 1  لا دخول إضافي (منع التكرار)."
+            elif M2_ENABLED and not is_crypto:
+                m2d = _rv_next_trading_day(nb_date)
+                rec['m2_state'] = 'PENDING'
+                rec['m2_day'] = m2d.isoformat()
+                m2_line = (f"🅱️ <b>الطريقة 2:</b> لم يدخلها البوت بالطريقة 1  مجدولة للدخول في شمعة "
+                           f"<b>{m2d}</b> بعد افتتاح الجلسة بـ {M2_ENTRY_DELAY_MIN} دقائق (وتُدار بنفس قواعد الطريقة 1).")
+            else:
+                rec['m2_state'] = 'SKIPPED'
+                rec['m2_reason'] = 'الطريقة 2 غير مفعّلة أو الرمز كريبتو'
+        else:
+            rec['m2_state'] = 'NOT_APPLICABLE'
+    _rv_save()
+    if is_red:
+        drop = (nb_close / sc - 1.0) * 100.0
+        msg = (
+            f"🔴 <b>READY: الشمعة التالية بيع (حمراء)</b>\n"
+            f"السهم: <b>{_html.escape(sym)}</b>\n"
+            f"شمعة الإشارة: {sig_date} | إغلاقها: {sc:.4f}\n"
+            f"الشمعة التالية: {nb_date} | إغلاقها: {nb_close:.4f} ({drop:+.2f}%)\n"
+            f"{m2_line}"
+        )
+        try: send_telegram(msg)
+        except Exception as e: print(f"   ⚠️ ready_vault telegram: {e}")
+        print(f"   🔴 READY vault ALERT {sym}: next close {nb_close:.4f} < signal close {sc:.4f}")
+    else:
+        print(f"   🟢 READY vault {sym}: next close {nb_close:.4f} >= signal close {sc:.4f}")
+
+def _rv_check_due():
+    now_ts = time.time()
+    with _ready_vault_lock:
+        keys = [k for k, r in _ready_vault['records'].items() if r.get('status') == 'WATCHING']
+    dirty = False
+    for k in keys:
+        try:
+            with _ready_vault_lock:
+                r = _ready_vault['records'].get(k)
+                if not r or now_ts - float(r.get('last_check', 0)) < READY_VAULT_CHECK_SEC:
+                    continue
+                r['last_check'] = now_ts
+            dirty = True
+            _rv_evaluate(k)
+            with _ready_vault_lock:   # انتهت المدة بلا تقييم: نوقف المراقبة فقط ولا نحذف السجل
+                r = _ready_vault['records'].get(k)
+                if r and r.get('status') == 'WATCHING' and now_ts > float(r.get('expires_at', 0)):
+                    r['status'] = 'EXPIRED'
+        except Exception as e:
+            print(f"   ⚠️ ready_vault check {k}: {e}")
+    if dirty:
+        _rv_save()
+
+# ─────────────────────────── الطريقة 2: التنفيذ ───────────────────────────
+def _rv_m2_finish(key, state, reason, notify=True):
+    with _ready_vault_lock:
+        r = _ready_vault['records'].get(key)
+        if not r:
+            return
+        r['m2_state'] = state
+        r['m2_reason'] = reason
+        sym = r['sym']; sd = r['signal_bar_date']
+    _rv_save()
+    print(f"   🅱️ M2 {sym} [{sd}] -> {state}: {reason}")
+    if notify:
+        try:
+            ic = "⚪" if state == 'SKIPPED' else "⏰"
+            send_telegram(f"{ic} <b>الطريقة 2  لم تُنفَّذ</b>\nالسهم: <b>{_html.escape(sym)}</b> | إشارة {sd}\nالسبب: {_html.escape(str(reason))}",
+                          disable_notification=True)
+        except Exception:
+            pass
+
+def _rv_m2_process(key, now_et):
+    with _ready_vault_lock:
+        r = dict(_ready_vault['records'].get(key) or {})
+    if not r or r.get('m2_state') != 'PENDING':
+        return
+    sym = r['sym']
+    sig_date = _parse_date(r['signal_bar_date'])
+    m2_day = _parse_date(r.get('m2_day'))
+    if sig_date is None or m2_day is None:
+        return
+    today = now_et.date()
+    if today < m2_day:
+        return
+    mins = now_et.hour * 60 + now_et.minute
+    if today > m2_day:
+        _rv_m2_finish(key, 'MISSED', f"فاتت شمعة الدخول ({m2_day}) دون تنفيذ"); return
+    if not _is_regular_market_open(now_et):
+        if mins >= 16 * 60:
+            _rv_m2_finish(key, 'MISSED', f"انتهت جلسة {m2_day} دون تنفيذ")
+        return
+    if mins - (9 * 60 + 30) < M2_ENTRY_DELAY_MIN:
+        return
+    if _dip_deadline_passed(now_et):
+        _rv_m2_finish(key, 'MISSED', f"تجاوز {DIP_ENTRY_DEADLINE_HOUR}:{DIP_ENTRY_DEADLINE_MIN:02d} ET دون تنفيذ"); return
+    if int(r.get('m2_attempts') or 0) >= M2_MAX_ATTEMPTS:
+        _rv_m2_finish(key, 'MISSED', "تعذر التنفيذ بعد محاولات متكررة (فشل مؤقت)"); return
+
+    # ── فحوص المنع (قبل أي أمر) ──
+    if _rv_already_traded_since(sym, sig_date):
+        _rv_m2_finish(key, 'SKIPPED', "يوجد دخول سابق على السهم بعد شمعة الإشارة (منع التكرار)"); return
+    if is_blacklisted(sym):
+        _rv_m2_finish(key, 'SKIPPED', "السهم في القائمة السوداء اليوم"); return
+    with _state_lock:
+        if sym in (_daily_state.get('user_rejected') or {}):
+            _rv_m2_finish(key, 'SKIPPED', "مرفوض يدوياً من تيليجرام"); return
+        ai_e = (_daily_state.get('ai_plan') or {}).get(sym)
+    if isinstance(ai_e, dict) and ai_e.get('decision') == 'VETO' and not ai_e.get('user_override'):
+        _rv_m2_finish(key, 'SKIPPED', "استبعاد الذكاء الاصطناعي (VETO)"); return
+    with _trades_lock:
+        _open_n = sum(1 for _t in open_trades.values() if (_t.get('qty_remaining') or 0) > 0)
+    if MAX_OPEN_TRADES and MAX_OPEN_TRADES > 0 and _open_n >= MAX_OPEN_TRADES:
+        _rv_m2_finish(key, 'SKIPPED', f"الحد الأقصى للصفقات المفتوحة ({_open_n}/{MAX_OPEN_TRADES})"); return
+
+    price = _get_latest_price(sym)
+    if price is None or price <= 0:
+        return
+    atr = float(r.get('signal_atr') or 0)
+    if atr <= 0:
+        atr = float(((watchlist.get(sym) or {}).get('atr')) or 0)
+    if atr <= 0:
+        _rv_m2_finish(key, 'SKIPPED', "لا توجد قيمة ATR صالحة"); return
+
+    pc = _rv_m2_precheck.get(key)
+    if not pc or time.time() - pc[0] > 300:
+        ok_pc, why_pc, extra = _final_pre_entry_check(sym)
+        pc = (time.time(), ok_pc, why_pc, extra)
+        _rv_m2_precheck[key] = pc
+    _, ok_pc, why_pc, extra = pc
+    if not ok_pc:
+        _rv_m2_finish(key, 'SKIPPED', f"فحص الأخبار/الأساسيات: {why_pc}"); return
+    fund_decision = extra['fv']['decision'] if extra else 'PASS'
+
+    # ── التنفيذ تحت نفس القفل المستخدم في الطريقة 1 لمنع التزامن والدخول المزدوج ──
+    with _entry_lock:
+        if _rv_already_traded_since(sym, sig_date):
+            _rv_m2_finish(key, 'SKIPPED', "دخول على السهم تم للتو (منع التكرار)"); return
+        with _ready_vault_lock:
+            rec = _ready_vault['records'].get(key)
+            if not rec or rec.get('m2_state') != 'PENDING':
+                return
+            rec['m2_state'] = 'ENTERING'          # يُحفظ قبل الأمر: لو توقف البوت لا يعيد الشراء
+            rec['m2_attempts'] = int(rec.get('m2_attempts') or 0) + 1
+        _rv_save()
+        ticket = generate_trade_id(sym)
+        sc = float(r['signal_close']); nbc = float(r.get('next_bar_close') or 0)
+        _entry_method_by_ticket[ticket] = (
+            'M2', f"شمعة الإشارة {sig_date} @ {sc:.4f} ثم شمعة حمراء {r.get('next_bar_date')} @ {nbc:.4f}")
+        tp_price = round(price + max(TP_ATR_MULT * atr, price * 0.005), 4)
+        _entry_ctx.bypass_lineage = True
+        try:
+            ok_exec, msg, info = execute_paper_trade(
+                sym, entry_estimate=price, tp_estimate=tp_price, sentiment=M2_TAG,
+                fundamental_decision=fund_decision, notional_override=AUTO_BRIDGE_EXECUTE_NOTIONAL,
+                atr_at_entry=atr, ticket=ticket)
+        except Exception as e:
+            ok_exec, msg, info = False, f"exception: {e}", None
+        finally:
+            _entry_ctx.bypass_lineage = False
+        if ok_exec:
+            try:
+                w = watchlist.get(sym)
+                if w is not None: w['entry_fired'] = True
+            except Exception:
+                pass
+            _rv_tag_trade(sym, info, 'M2', sig_date)
+            entry_px = price
+            try:
+                with _trades_lock:
+                    entry_px = float((open_trades.get(sym) or {}).get('entry') or price)
+            except Exception:
+                pass
+            _rv_mark_entered(sym, sig_date.isoformat(), 'M2', ticket, entry_px)
+            print(f"   ✅ M2 EXEC {sym} @ {entry_px:.4f} | ATR={atr:.4f} | ticket={ticket}")
+            try:
+                _dlog(sym, 'EXECUTED', f"دخول الطريقة 2 (بعد شمعة حمراء) | إشارة {sig_date}", 'entry', entry_px)
+            except Exception:
+                pass
+            try: _remove_from_all_pipelines(sym, "executed_m2")
+            except Exception: pass
+            return
+        _entry_method_by_ticket.pop(ticket, None)
+        if _is_temporary_failure(msg):
+            with _ready_vault_lock:
+                rec = _ready_vault['records'].get(key)
+                if rec and rec.get('m2_state') == 'ENTERING':
+                    rec['m2_state'] = 'PENDING'
+            _rv_save()
+            print(f"   ⏳ M2 {sym}: {msg}  إعادة المحاولة")
+            return
+        _rv_m2_finish(key, 'SKIPPED', f"فشل التنفيذ: {msg}")
+
+def _rv_m2_tick():
+    if not (READY_VAULT_ENABLED and M2_ENABLED):
+        return
+    now_et = datetime.now(ET)
+    with _ready_vault_lock:
+        keys = [k for k, r in _ready_vault['records'].items() if r.get('m2_state') == 'PENDING']
+    for k in keys:
+        try:
+            _rv_m2_process(k, now_et)
+        except Exception as e:
+            print(f"   ⚠️ M2 process {k}: {e}")
+
+# ─────────────────────────── العرض في تيليجرام ───────────────────────────
+def _rv_method_stats():
+    out = {M1_TAG: dict(n=0, open=0, closed=0, wins=0, usd=0.0), M2_TAG: dict(n=0, open=0, closed=0, wins=0, usd=0.0)}
+    try:
+        conn = sqlite3.connect(DB_NAME, timeout=10)
+        try:
+            rows = conn.execute(
+                "SELECT entry_news_sentiment, status, COALESCE(realized_pnl_usd,0) FROM trades_audit "
+                "WHERE entry_news_sentiment IN (?,?)", (M1_TAG, M2_TAG)).fetchall()
+        finally:
+            conn.close()
+        for tag, st, pnl in rows:
+            o = out[tag]
+            o['n'] += 1
+            o['usd'] += float(pnl or 0)
+            if st == 'CLOSED':
+                o['closed'] += 1
+                if float(pnl or 0) > 0: o['wins'] += 1
+            else:
+                o['open'] += 1
+    except Exception as e:
+        print(f"   ⚠️ rv_method_stats: {e}")
+    return out
+
+def _rv_state_text(r):
+    st = r.get('status'); m2 = r.get('m2_state'); em = r.get('entry_method')
+    nb = ""
+    if r.get('next_bar_close'):
+        try:
+            sc = float(r['signal_close']); nc = float(r['next_bar_close'])
+            nb = f" | التالية {r.get('next_bar_date')} @{nc:.2f} ({(nc / sc - 1) * 100:+.1f}%)"
+        except Exception:
+            pass
+    if em == 'M1':
+        ent = f"✅ دخل بالطريقة 1 @{float(r.get('entry_price') or 0):.2f}"
+    elif em == 'M2':
+        ent = f"✅ دخل بالطريقة 2 @{float(r.get('entry_price') or 0):.2f}"
+    elif m2 == 'PENDING':
+        ent = f"⏳ الطريقة 2 مجدولة {r.get('m2_day')}"
+    elif m2 == 'ENTERING':
+        ent = "🔄 الطريقة 2 قيد التنفيذ"
+    elif m2 in ('SKIPPED', 'MISSED'):
+        ent = f"⚪ لم يدخل ({r.get('m2_reason') or m2})"
+    else:
+        ent = "لم يدخل بعد"
+    icon = {'WATCHING': '🟡', 'RED_ALERTED': '🔴', 'GREEN_OK': '🟢', 'EXPIRED': '⏹'}.get(st, '•')
+    return f"{icon} <b>{_html.escape(r['sym'])}</b> | إشارة {r['signal_bar_date']} @{float(r['signal_close']):.2f}{nb}\n    {_html.escape(ent)}"
+
+def _rv_sorted_records():
+    with _ready_vault_lock:
+        recs = [dict(r) for r in _ready_vault['records'].values()]
+    recs.sort(key=lambda x: (x.get('signal_bar_date', ''), x.get('first_seen', 0)), reverse=True)
+    return recs
+
+def _rv_count_label():
+    try:
+        with _ready_vault_lock:
+            return len(_ready_vault['records'])
+    except Exception:
+        return 0
+
+def _rv_build_page(page=0):
+    recs = _rv_sorted_records()
+    total = len(recs)
+    pages = max(1, (total + READY_VAULT_PAGE_SIZE - 1) // READY_VAULT_PAGE_SIZE)
+    page = max(0, min(int(page or 0), pages - 1))
+    chunk = recs[page * READY_VAULT_PAGE_SIZE:(page + 1) * READY_VAULT_PAGE_SIZE]
+    c_watch = sum(1 for r in recs if r.get('status') == 'WATCHING')
+    c_red = sum(1 for r in recs if r.get('status') == 'RED_ALERTED')
+    c_green = sum(1 for r in recs if r.get('status') == 'GREEN_OK')
+    c_pend = sum(1 for r in recs if r.get('m2_state') == 'PENDING')
+    lines = [f"🗂️ <b>خزنة إشارات READY</b> | الإجمالي {total}",
+             f"🟡 بانتظار الشمعة التالية: {c_watch} | 🔴 شمعة بيع: {c_red} | 🟢 شمعة صاعدة: {c_green} | ⏳ طريقة 2 مجدولة: {c_pend}"]
+    if page == 0:
+        st = _rv_method_stats()
+        for lbl, tag in (("🅰️ الطريقة 1", M1_TAG), ("🅱️ الطريقة 2", M2_TAG)):
+            o = st[tag]
+            wr = (o['wins'] / o['closed'] * 100.0) if o['closed'] else 0.0
+            lines.append(f"{lbl}: {o['n']} صفقة (مفتوحة {o['open']} | مغلقة {o['closed']} | نجاح {wr:.0f}% | محقق ${o['usd']:+.2f})")
+    lines.append(f"صفحة {page + 1}/{pages}")
+    lines.append("")
+    if not chunk:
+        lines.append("لا توجد إشارات محفوظة بعد.")
+    for r in chunk:
+        lines.append(_rv_state_text(r))
+    text = "\n".join(lines)
+    if len(text) > 3900:
+        text = text[:3890] + "…"
+    nav = []
+    if page > 0: nav.append({"text": "◀️ السابق", "callback_data": f"rvault:pg:{page - 1}"})
+    if page < pages - 1: nav.append({"text": "التالي ▶️", "callback_data": f"rvault:pg:{page + 1}"})
+    rows = [nav] if nav else []
+    rows.append([{"text": "🔄 تحديث", "callback_data": f"rvault:pg:{page}"},
+                 {"text": "📄 ملف CSV", "callback_data": "rvault:csv"}])
+    return text, {"inline_keyboard": rows}
+
+def _rv_edit_text(message_id, text, kb):
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText"
+        payload = {"chat_id": TELEGRAM_CHAT_ID, "message_id": message_id, "text": text, "parse_mode": "HTML",
+                   "disable_web_page_preview": True, "reply_markup": kb}
+        r = requests.post(url, json=payload, timeout=15)
+        if r.status_code != 200 and "not modified" not in r.text.lower():
+            print(f"   ⚠️ rv edit {r.status_code}: {r.text[:120]}")
+            return False
+        return True
+    except Exception as e:
+        print(f"   ⚠️ rv edit: {e}")
+        return False
+
+def _rv_send_vault_page(page=0, edit_msg_id=None):
+    try:
+        text, kb = _rv_build_page(page)
+        if edit_msg_id:
+            if _rv_edit_text(edit_msg_id, text, kb):
+                return
+        send_telegram(text, reply_markup=kb, disable_notification=True)
+    except Exception as e:
+        print(f"   ⚠️ rv send page: {e}")
+
+def _rv_send_csv():
+    try:
+        import csv as _csv
+        recs = _rv_sorted_records()
+        cols = ['sym', 'signal_bar_date', 'signal_close', 'status', 'next_bar_date', 'next_bar_close',
+                'm2_state', 'm2_day', 'm2_reason', 'entry_method', 'entry_price', 'entry_ticket', 'entered_at',
+                'renewals', 'first_seen', 'last_seen', 'expires_at']
+        with open(READY_VAULT_CSV, "w", encoding="utf-8-sig", newline="") as f:
+            wr = _csv.writer(f)
+            wr.writerow(cols)
+            for r in recs:
+                row = []
+                for c in cols:
+                    v = r.get(c)
+                    if c in ('first_seen', 'last_seen', 'expires_at') and v:
+                        v = datetime.fromtimestamp(float(v), ET).strftime('%Y-%m-%d %H:%M')
+                    row.append(v)
+                wr.writerow(row)
+        _send_telegram_document(READY_VAULT_CSV, caption=f"🗂️ خزنة READY كاملة ({len(recs)} إشارة)")
+    except Exception as e:
+        print(f"   ⚠️ rv csv: {e}")
+
+def _rv_handle_callback(cq, data):
+    parts = data.split(":")
+    act = parts[1] if len(parts) > 1 else "open"
+    _tg_answer_callback(cq.get("id"), "جاري عرض خزنة READY...")
+    if act == "csv":
+        threading.Thread(target=_rv_send_csv, daemon=True).start()
+    elif act == "pg":
+        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        mid = (cq.get("message") or {}).get("message_id")
+        threading.Thread(target=_rv_send_vault_page, args=(page, mid), daemon=True).start()
+    else:
+        threading.Thread(target=_rv_send_vault_page, args=(0, None), daemon=True).start()
+
+def ready_vault_summary(limit=30):
+    return "\n".join(_rv_state_text(r) for r in _rv_sorted_records()[:limit])
+
+def start_ready_vault():
+    global _ready_vault_started
+    if not READY_VAULT_ENABLED or _ready_vault_started:
+        return
+    _ready_vault_started = True
+    _rv_load()
+    # صفقات طريقة 2 كانت قيد التنفيذ عند توقف البوت: لا نعيد الشراء أبداً
+    try:
+        with _ready_vault_lock:
+            for k, r in _ready_vault['records'].items():
+                if r.get('m2_state') == 'ENTERING':
+                    if r['sym'] in open_trades:
+                        r['m2_state'] = 'ENTERED'; r['entry_method'] = r.get('entry_method') or 'M2'
+                    else:
+                        r['m2_state'] = 'SKIPPED'
+                        r['m2_reason'] = 'انقطع التشغيل أثناء التنفيذ  راجع Alpaca يدوياً (لن يُعاد الشراء)'
+        _rv_save()
+    except Exception as e:
+        print(f"   ⚠️ rv startup fix: {e}")
+    def loop():
+        while True:
+            try:
+                _rv_capture_current_ready()
+                _rv_check_due()
+                _rv_m2_tick()
+            except Exception as e:
+                print(f"   ⚠️ ready_vault loop: {e}")
+            time.sleep(READY_VAULT_POLL_SEC)
+    threading.Thread(target=loop, daemon=True).start()
+    print(f"   🗂️ READY vault + Method2 started (retention={READY_VAULT_RETENTION_DAYS}d | M2={'ON' if M2_ENABLED else 'OFF'} | file={os.path.basename(READY_VAULT_FILE)})")
+
+
 def main():
     print("=" * 50)
     print(f"🚀 بدأ v019.29-dip-entry {MODE_TAG}")
@@ -11363,6 +12071,7 @@ def main():
     start_watchlist_monitor(interval_sec=ENTRY_MONITOR_NORMAL_SEC)
     start_daily_performance_report()
     start_scanner_scheduler(interval_sec=SCANNER_INTERVAL_SEC)
+    start_ready_vault()
     print(f"   ✅ جاهز {MODE_TAG}  open={len(open_trades)}/{_cap_txt()} hot_watch={len(watchlist)} confluence={len(bounce_watchlist)}")
     try:
         while True:
