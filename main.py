@@ -2147,6 +2147,50 @@ def _ask_close_confirmation(sym):
     ]]}
     send_telegram(msg, reply_markup=kb)
 
+def _close_position_manual(sym):
+    """إغلاق كامل للمركز من Alpaca نفسها. يرجّع (qty_before, filled_qty, filled_price, avg_entry, error)."""
+    asym = sym.replace('/', '')
+    try:
+        # إلغاء كل الأوامر المفتوحة (بيع أو شراء) لأنها تحجز الكمية أو تسبب رفض البيع
+        for o in _get_open_orders_for_symbol(sym):
+            trading.cancel_order_by_id(o.id)
+        for _ in range(10):
+            if not _get_open_orders_for_symbol(sym):
+                break
+            time.sleep(0.5)
+        pos = trading.get_open_position(asym)
+        qty = float(pos.qty or 0)
+        avg = float(pos.avg_entry_price or 0)
+        order = trading.close_position(asym)   # يبيع المتاح كله حتى الكسور الصغيرة
+    except Exception as e:
+        return 0.0, 0.0, 0.0, 0.0, str(e)
+
+    o, st = None, ''
+    for _ in range(20):
+        try:
+            o = trading.get_order_by_id(order.id)
+            st = _order_status_str(o)
+            if st in ('filled', 'canceled', 'rejected', 'expired'):
+                break
+        except Exception:
+            pass
+        time.sleep(0.5)
+    if st not in ('filled', 'canceled', 'rejected', 'expired'):
+        try:
+            trading.cancel_order_by_id(order.id)
+            time.sleep(1.0)
+            o = trading.get_order_by_id(order.id)
+            st = _order_status_str(o)
+        except Exception:
+            pass
+    _invalidate_account_cache()
+    fq = float(getattr(o, 'filled_qty', 0) or 0)
+    fp = float(getattr(o, 'filled_avg_price', 0) or 0)
+    if fq <= 0 or fp <= 0:
+        return qty, 0.0, 0.0, avg, f"لم يتم التنفيذ (حالة الأمر: {st or 'غير معروفة'})"
+    _record_unsettled_sale(sym, fq, fp)
+    return qty, fq, fp, avg, ""
+
 def _manual_close_trade_from_telegram(sym, silent_only=False, refresh_pinned_open=False, page=0):
     lk = _trade_lock(sym)
     if not lk.acquire(timeout=30):
@@ -2182,21 +2226,18 @@ def _manual_close_trade_unlocked(sym, silent_only=False, refresh_pinned_open=Fal
             t['_closing_manual'] = True
         try:
             _cancel_tp_if_any(t)
-            qty = round(float(t.get('qty_remaining') or 0), 8)
-            px = float(_get_latest_price(sym) or t.get('last_price') or t.get('last_bar_close') or t.get('entry') or 0)
-            if qty <= 0:
-                _cleanup_tp(sym, t.get('trade_id'))
-                if refresh_pinned_open:
-                    _update_pinned_dashboard(force_new_pin=False, capture_snapshot=False, view='open', page=page)
-                return True
-            ok, fq, fp = _sell_market_confirmed(sym, qty, px, "MANUAL (Telegram)")
-            if not ok or fq <= 0:
+            qty, fq, fp, avg, err = _close_position_manual(sym)
+            if err:
                 with _trades_lock:
                     if sym in open_trades:
                         open_trades[sym]['_closing_manual'] = False
-                if not silent_only:
-                    send_telegram(f"❌ <b>{_h(MODE_TAG)} فشل إغلاق {_h(sym)}</b>\nلم يكتمل تنفيذ البيع في Alpaca؛ تبقى الصفقة مفتوحة.", disable_notification=True)
+                # يظهر دائماً حتى من زر الرسالة المثبتة، مع سبب Alpaca
+                send_telegram(f"❌ <b>{_h(MODE_TAG)} فشل إغلاق {_h(sym)}</b>\nالسبب: {_h(err[:300])}")
                 return False
+            # الحساب على أرقام Alpaca الفعلية: الكمية ومتوسط الدخول وسعر التنفيذ
+            t['qty_remaining'] = qty
+            if avg > 0:
+                t['entry'] = avg
             closed_full = _apply_full_exit_result(sym, t, fq, fp, "MANUAL CLOSE (Telegram)")
             if not closed_full:
                 with _trades_lock:
@@ -11421,6 +11462,7 @@ READY_VAULT_POLL_SEC = 30               # كل كم ثانية: التقاط إ�
 READY_VAULT_CHECK_SEC = 600             # كل كم ثانية نفحص الشمعة التالية لكل إشارة قيد المراقبة
 M1_GREEN_ENABLED = True                 # الطريقة 1: شمعة تالية خضراء => دخول في الشمعة اللي بعدها
 M2_ENABLED = False                      # الطريقة 2 معطّلة
+GAP_FLAT_PCT = 0.1                      # فرق الافتتاح عن إغلاق الإشارة حتى ±0.1% = بدون فجوة
 M2_ENTRY_DELAY_MIN = 5                  # ننتظر كم دقيقة بعد افتتاح جلسة الشمعة 3 قبل الشراء
 M2_MAX_ATTEMPTS = 60                    # أقصى محاولات للفشل المؤقت (سبريد/عدم امتلاء) قبل اعتبارها فائتة
 READY_VAULT_PAGE_SIZE = 10              # عدد الصفوف في كل صفحة داخل تيليجرام
@@ -11685,6 +11727,9 @@ def _rv_evaluate(key):
         if rec.get('entry_method') or _rv_already_traded_since(sym, sig_date):
             rec['m2_state'] = 'SKIPPED'
             rec['m2_reason'] = 'البوت دخلها بالفعل'
+        elif is_green and _rv_gap_type(nb_open, sc) == 'DOWN':
+            rec['m2_state'] = 'SKIPPED'
+            rec['m2_reason'] = 'الشمعة التالية فتحت بفجوة هبوط'
         elif is_green and M1_GREEN_ENABLED and not is_crypto:
             m1d = _rv_next_trading_day(nb_date)
             rec['m2_state'] = 'PENDING'
@@ -11698,7 +11743,7 @@ def _rv_evaluate(key):
     if is_red:
         drop = (nb_close / sc - 1.0) * 100.0
         msg = (
-            f"🔴 <b>READY: الشمعة التالية بيع (حمراء)</b>\n"
+            f"⬇️ <b>READY: الشمعة التالية أغلقت تحت إغلاق الإشارة</b>\n"
             f"السهم: <b>{_html.escape(sym)}</b>\n"
             f"{_rv_asset_line(sym)}\n"
             f"{_rv_candle_counter(_rv_sorted_records())}\n"
@@ -11711,7 +11756,7 @@ def _rv_evaluate(key):
         print(f"   🔴 READY vault ALERT {sym}: next close {nb_close:.4f} < signal close {sc:.4f}")
     else:
         if m2_line:
-            try: send_telegram(f"🟢 <b>READY: الشمعة التالية خضراء</b>\nالسهم: <b>{_html.escape(sym)}</b>\n"
+            try: send_telegram(f"⬆️ <b>READY: الشمعة التالية أغلقت فوق إغلاق الإشارة</b>\nالسهم: <b>{_html.escape(sym)}</b>\n"
                                f"{_rv_asset_line(sym)}\n{_rv_candle_counter(_rv_sorted_records())}\n{m2_line}")
             except Exception as e: print(f"   ⚠️ ready_vault telegram: {e}")
         print(f"   🟢 READY vault {sym}: next close {nb_close:.4f} vs signal close {sc:.4f}")
@@ -11770,6 +11815,11 @@ def _rv_m2_process(key, now_et):
     m2_day = _parse_date(r.get('m2_day'))
     if sig_date is None or m2_day is None:
         return
+    op = _rv_next_open(r)
+    if not op:
+        return   # لا شراء قبل التأكد من عدم وجود فجوة هبوط
+    if _rv_gap_type(op, float(r['signal_close'])) == 'DOWN':
+        _rv_m2_finish(key, 'SKIPPED', "الشمعة التالية فتحت بفجوة هبوط"); return
     today = now_et.date()
     if today < m2_day:
         return
@@ -11946,12 +11996,21 @@ def _rv_asset_line(sym):
         _rv_info_cache[sym] = line
     return line
 
+def _rv_color(r):
+    """لون الشمعة التالية (التعريف الوحيد لكل العدادات): الإغلاق مقابل الافتتاح. None = لا توجد بيانات."""
+    if not r.get('next_bar_close'):
+        return None
+    op = _rv_next_open(r)
+    if not op:
+        return None
+    r['next_bar_open'] = op
+    nc = float(r['next_bar_close'])
+    return 'G' if nc > op else ('R' if nc < op else 'N')
+
 def _rv_candle_counter(recs):
-    """عداد الشمعة التالية المنتهية: حمراء = إغلاقها أقل من إغلاق شمعة الإشارة، وإلا خضراء."""
-    done = [r for r in recs if r.get('next_bar_close') and float(r['signal_close']) > 0.001]
-    red = sum(1 for r in done if float(r['next_bar_close']) < float(r['signal_close']))
-    green = sum(1 for r in done if float(r['next_bar_close']) > float(r['signal_close']))
+    done = [c for c in (_rv_color(r) for r in recs if float(r.get('signal_close') or 0) > 0.001) if c]
     pct = lambda n: (n / len(done) * 100.0) if done else 0.0
+    red, green = done.count('R'), done.count('G')
     return (f"🔴 شمعات حمراء انتهت: {red} ({pct(red):.1f}%)\n"
             f"🟢 شمعات خضراء انتهت: {green} ({pct(green):.1f}%)")
 
@@ -11976,7 +12035,7 @@ def _rv_state_text(r):
         ent = f"⚪ لم يدخل ({r.get('m2_reason') or m2})"
     else:
         ent = "لم يدخل بعد"
-    icon = {'WATCHING': '🟡', 'RED_ALERTED': '🔴', 'GREEN_OK': '🟢', 'EXPIRED': '⏹'}.get(st, '•')
+    icon = {'G': '🟢', 'R': '🔴', 'N': '⚪'}.get(_rv_color(r)) or {'WATCHING': '🟡', 'EXPIRED': '⏹'}.get(st, '•')
     return f"{icon} <b>{_html.escape(r['sym'])}</b> | إشارة {r['signal_bar_date']} @{float(r['signal_close']):.2f}{nb}\n    {_rv_asset_line(r['sym'])}\n    {_html.escape(ent)}"
 
 def _rv_sorted_records():
@@ -11999,11 +12058,11 @@ def _rv_build_page(page=0):
     page = max(0, min(int(page or 0), pages - 1))
     chunk = recs[page * READY_VAULT_PAGE_SIZE:(page + 1) * READY_VAULT_PAGE_SIZE]
     c_watch = sum(1 for r in recs if r.get('status') == 'WATCHING')
-    c_red = sum(1 for r in recs if r.get('status') == 'RED_ALERTED')
-    c_green = sum(1 for r in recs if r.get('status') == 'GREEN_OK')
+    colors = [_rv_color(r) for r in recs]
+    c_red, c_green = colors.count('R'), colors.count('G')
     c_pend = sum(1 for r in recs if r.get('m2_state') == 'PENDING')
     lines = [f"🗂️ <b>خزنة إشارات READY</b> | الإجمالي {total}",
-             f"🟡 بانتظار الشمعة التالية: {c_watch} | 🔴 شمعة بيع: {c_red} | 🟢 شمعة صاعدة: {c_green} | ⏳ دخول مجدول: {c_pend}"]
+             f"🟡 بانتظار الشمعة التالية: {c_watch} | 🔴 حمراء: {c_red} | 🟢 خضراء: {c_green} | ⏳ دخول مجدول: {c_pend}"]
     lines.append(_rv_candle_counter(recs))
     if page == 0:
         st = _rv_method_stats()
@@ -12098,6 +12157,46 @@ def _rv_next_open(r):
         print(f"   ⚠️ rv next open {r.get('sym')}: {e}")
     return None
 
+def _rv_gap_type(open_px, signal_close):
+    g = (open_px / signal_close - 1.0) * 100.0
+    if g > GAP_FLAT_PCT: return 'UP'
+    if g < -GAP_FLAT_PCT: return 'DOWN'
+    return 'FLAT'
+
+def _rv_gap_report(recs):
+    """عدّ الشمعة التالية حسب الفجوة ولونها (الإغلاق مقابل الافتتاح) مع أسماء الأسهم."""
+    cases, missing, special = {}, [], []
+    total = 0
+    for r in recs:
+        if not r.get('next_bar_close'):
+            continue
+        sc, nc = float(r['signal_close']), float(r['next_bar_close'])
+        op = _rv_next_open(r)
+        name = f"{_html.escape(r['sym'])} ({r['signal_bar_date']})"
+        if not op:
+            missing.append(name); continue
+        total += 1
+        gap = _rv_gap_type(op, sc)
+        color = 'G' if nc > op else ('R' if nc < op else 'N')
+        cases.setdefault((gap, color), []).append(
+            (name, (op / sc - 1) * 100.0, (nc / sc - 1) * 100.0))
+        if gap == 'UP' and color == 'R' and nc > sc:
+            special.append(name)
+    out = [f"📐 <b>الفجوات ولون الشمعة التالية</b> (المحسوبة: {total})"]
+    for gap, gtxt in (('UP', '⬆️ فجوة لأعلى'), ('FLAT', '➡️ بدون فجوة'), ('DOWN', '⬇️ فجوة هبوط')):
+        for color, ctxt in (('G', '🟢 خضراء'), ('R', '🔴 حمراء'), ('N', '⚪ بلا جسم')):
+            items = cases.get((gap, color), [])
+            if color == 'N' and not items:
+                continue
+            pct = (len(items) / total * 100.0) if total else 0.0
+            out.append(f"\n<b>{gtxt} + {ctxt}: {len(items)} ({pct:.1f}%)</b>")
+            out += [f"  {n}: فجوة {g:+.2f}% | الإغلاق من الإشارة {c:+.2f}%" for n, g, c in items]
+    out.append(f"\n⚠️ فجوة لأعلى + حمراء لكن أغلقت فوق الإشارة: {len(special)}"
+               + (f" ({'، '.join(special)})" if special else ""))
+    if missing:
+        out.append(f"غير محسوبة (لا يوجد سعر افتتاح): {'، '.join(missing)}")
+    return "\n".join(out)
+
 def _rv_build_stats_report():
     recs = [r for r in _rv_sorted_records() if float(r.get('signal_close') or 0) > 0.001]
     up, down, flat, rows, waiting = [], [], 0, [], []
@@ -12116,12 +12215,15 @@ def _rv_build_stats_report():
             continue
         nc = float(r['next_bar_close'])
         chg = (nc / sc - 1) * 100
-        if nc > sc:
+        color = _rv_color(r)
+        if color == 'G':
             up.append(chg); icon = '🟢'
-        elif nc < sc:
+        elif color == 'R':
             down.append(chg); icon = '🔴'
-        else:
+        elif color == 'N':
             flat += 1; icon = '⚪'
+        else:
+            icon = '❔'
         op = _rv_next_open(r)
         size = f"{(nc / op - 1) * 100:+.2f}%" if op else "غير متاح"
         rows.append(f"{icon} {head}\n    من الإشارة: {chg:+.2f}% | جسم الشمعة: {size} | الآن: {now_txt}")
@@ -12130,11 +12232,13 @@ def _rv_build_stats_report():
     pct = lambda n: (n / done * 100) if done else 0.0
     avg = lambda v: (sum(v) / len(v)) if v else 0.0
     lines = [f"📊 <b>عداد شموع READY</b> | الإشارات: {len(recs)} | لها نتيجة: {done}",
-             f"🟢 صعدت: {len(up)} ({pct(len(up)):.1f}%) | متوسط {avg(up):+.2f}%",
-             f"🔴 هبطت: {len(down)} ({pct(len(down)):.1f}%) | متوسط {avg(down):+.2f}%",
-             f"⚪ بدون تغير: {flat} ({pct(flat):.1f}%)",
+             f"🟢 خضراء: {len(up)} ({pct(len(up)):.1f}%) | متوسط {avg(up):+.2f}%",
+             f"🔴 حمراء: {len(down)} ({pct(len(down)):.1f}%) | متوسط {avg(down):+.2f}%",
+             f"⚪ بلا جسم: {flat} ({pct(flat):.1f}%)",
              ""]
-    return "\n".join(lines + rows + waiting)
+    gap_txt = _rv_gap_report(recs)
+    _rv_save()
+    return "\n".join(lines + [gap_txt, ""] + rows + waiting)
 
 def _rv_send_stats():
     try:
