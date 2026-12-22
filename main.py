@@ -6982,9 +6982,25 @@ def _order_status_str(order_obj):
     st = getattr(order_obj, 'status', '')
     return str(getattr(st, 'value', st) or '').lower()
 
+def _floor_qty(q):
+    """تقريب لأسفل إلى 9 خانات (دقة Alpaca) حتى لا نطلب أكثر من الرصيد."""
+    return math.floor(float(q or 0) * 1e9 + 1e-3) / 1e9
+
+def _clamp_sell_qty(ticker, qty):
+    """لا تتجاوز المتاح فعلياً في Alpaca؛ ولو الفرق كسر ضئيل نبيع المتاح كله."""
+    try:
+        pos = trading.get_open_position(ticker.replace('/', ''))
+        avail = float(pos.qty_available or 0)
+    except Exception as e:
+        print(f"   ⚠️ qty_available {ticker}: {e}")
+        return qty
+    if avail > 0 and (qty >= avail or avail - qty < 0.000001):
+        return avail
+    return qty
+
 def _sell_market_confirmed(ticker, qty, price, reason=""):
     est_price = float(price or 0)
-    req_qty = round(float(qty or 0), 8)
+    req_qty = _floor_qty(qty)
     if req_qty < 0.000001:
         return True, 0.0, est_price
 
@@ -6994,10 +7010,22 @@ def _sell_market_confirmed(ticker, qty, price, reason=""):
 
     try:
         _cancel_conflicting_open_orders(ticker, OrderSide.SELL)
-        order = trading.submit_order(MarketOrderRequest(
-            symbol=ticker, qty=req_qty, side=OrderSide.SELL,
-            time_in_force=(TimeInForce.GTC if _is_crypto(ticker) else TimeInForce.DAY)
-        ))
+        req_qty = _clamp_sell_qty(ticker, req_qty)
+        def _send(q):
+            return trading.submit_order(MarketOrderRequest(
+                symbol=ticker, qty=q, side=OrderSide.SELL,
+                time_in_force=(TimeInForce.GTC if _is_crypto(ticker) else TimeInForce.DAY)
+            ))
+        try:
+            order = _send(req_qty)
+        except Exception as e:
+            # احتياط: لو الرفض بسبب كسر تقريب، أعد المحاولة بالمتاح الذي ذكرته Alpaca
+            m = re.search(r'"available"\s*:\s*"([0-9.]+)"', str(e))
+            avail = float(m.group(1)) if m else 0.0
+            if not (avail > 0 and 0 < req_qty - avail < 0.000001):
+                raise
+            req_qty = avail
+            order = _send(req_qty)
         _invalidate_account_cache()
     except Exception as e:
         print(f"❌ Sell {ticker}: {e}")
