@@ -1789,7 +1789,7 @@ def _notify_entry(ticker, ticket, entry_price, qty, tp_price,
     _m = _entry_method_by_ticket.pop(ticket, None)
     meth_line = ""
     if _m:
-        _mn = "1 (دخول على النزلة)" if _m[0] == 'M1' else "2 (دخول بعد شمعة بيع حمراء)"
+        _mn = "1 (بعد شمعة خضراء)" if _m[0] == 'M1' else "2"
         meth_line = f"\n🧭 طريقة الدخول: <b>{_mn}</b> | {_h(_m[1])}"
     send_telegram(
         f"🟢 <b>{_h(MODE_TAG)} شراء</b>  <b>{_h(ticker)}</b> [{_h(sec_lbl)}]\n{_h(ticket)}\nسعر الشراء: {entry_price:.4f}\n"
@@ -1967,6 +1967,7 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
         {"text": f"🗂️ خزنة READY ({_rv_count_label()})", "callback_data": "rvault:open"},
         {"text": "📄 CSV الخزنة", "callback_data": "rvault:csv"},
     ])
+    rows.append([{"text": "📊 عداد الشموع", "callback_data": "rvault:stats"}])
     rows.append([
         {"text": "🏦 كشف Alpaca الرسمي (5)", "callback_data": "alpaca_stmt"},
     ])
@@ -8738,7 +8739,7 @@ def _dip_entry_gate(sym, w, sa, bw, price, now_et, sig_close):
 
 def _any_dip_waiting():
     """هل فيه سهم مستني النزلة دلوقتي؟ (لتسريع دورة المراقبة لكل ثانيتين)"""
-    if not DIP_ENTRY_ENABLED:
+    if M1_GREEN_ENABLED or not DIP_ENTRY_ENABLED:
         return False
     try:
         for sym, w in list(watchlist.items()):
@@ -8877,6 +8878,9 @@ def _check_watchlist_entry_locked(sym):
             })
         except Exception:
             pass
+    if M1_GREEN_ENABLED and sa.confluence_entry_ready:
+        sa.update_bar(price, datetime.now(timezone.utc))   # لا شراء هنا: الدخول من الخزنة فقط
+        return
     if sa.confluence_entry_ready:
         gate_st, gate_why = _smooth_entry_gate(sym, w, sa, price, now_et)
         if gate_st == 'AI_VETO':
@@ -11387,10 +11391,11 @@ READY_VAULT_ENABLED = True
 READY_VAULT_RETENTION_DAYS = 7          # مدة المراقبة (تتجدد عند ظهور الإشارة من جديد)
 READY_VAULT_POLL_SEC = 30               # كل كم ثانية: التقاط إشارات READY + محاولة الدخول بالطريقة 2
 READY_VAULT_CHECK_SEC = 600             # كل كم ثانية نفحص الشمعة التالية لكل إشارة قيد المراقبة
-M2_ENABLED = True                       # تشغيل/إيقاف الدخول بالطريقة 2
+M1_GREEN_ENABLED = True                 # الطريقة 1: شمعة تالية خضراء => دخول في الشمعة اللي بعدها
+M2_ENABLED = False                      # الطريقة 2 معطّلة
 M2_ENTRY_DELAY_MIN = 5                  # ننتظر كم دقيقة بعد افتتاح جلسة الشمعة 3 قبل الشراء
 M2_MAX_ATTEMPTS = 60                    # أقصى محاولات للفشل المؤقت (سبريد/عدم امتلاء) قبل اعتبارها فائتة
-READY_VAULT_PAGE_SIZE = 15              # عدد الصفوف في كل صفحة داخل تيليجرام
+READY_VAULT_PAGE_SIZE = 10              # عدد الصفوف في كل صفحة داخل تيليجرام
 M1_TAG = 'CONFLUENCE_NEXT_BAR'
 M2_TAG = 'CONFLUENCE_M2_RED_NEXT'
 READY_VAULT_FILE = _stable_path(f"ready_signals_vault_{MODE_SUFFIX}.json")
@@ -11571,6 +11576,8 @@ def _rv_mark_entered(sym, signal_bar, method, ticket, price):
         r['entered_at'] = datetime.now(ET).isoformat()
         if method == 'M2':
             r['m2_state'] = 'ENTERED'
+        elif r.get('m2_state') == 'ENTERING':
+            r['m2_state'] = 'ENTERED'
         elif r.get('m2_state') in (None, 'PENDING'):
             r['m2_state'] = 'SKIPPED'
             r['m2_reason'] = 'دخل بالطريقة 1'
@@ -11628,13 +11635,14 @@ def _rv_evaluate(key):
     for _, row in df.sort_values('timestamp').iterrows():
         bd = _rv_bar_date(row['timestamp'], is_crypto)
         if bd > sig_date:
-            nxt = (bd, float(row['close']))
+            nxt = (bd, float(row['close']), float(row['open']))
             break
     if nxt is None:
         return
-    nb_date, nb_close = nxt
+    nb_date, nb_close, nb_open = nxt
     sc = float(r['signal_close'])
     is_red = nb_close < sc
+    is_green = nb_close > sc
     m2_line = ""
     with _ready_vault_lock:
         rec = _ready_vault['records'].get(key)
@@ -11642,23 +11650,20 @@ def _rv_evaluate(key):
             return
         rec['next_bar_date'] = nb_date.isoformat()
         rec['next_bar_close'] = nb_close
+        rec['next_bar_open'] = nb_open
         rec['status'] = 'RED_ALERTED' if is_red else 'GREEN_OK'
         if is_red:
             rec['alerted_at'] = time.time()
-            entered_m1 = (rec.get('entry_method') == 'M1') or _rv_already_traded_since(sym, sig_date)
-            if entered_m1:
-                rec['m2_state'] = 'SKIPPED'
-                rec['m2_reason'] = 'البوت دخلها بالفعل (الطريقة 1)'
-                m2_line = "ℹ️ البوت دخل هذه الإشارة بالطريقة 1  لا دخول إضافي (منع التكرار)."
-            elif M2_ENABLED and not is_crypto:
-                m2d = _rv_next_trading_day(nb_date)
-                rec['m2_state'] = 'PENDING'
-                rec['m2_day'] = m2d.isoformat()
-                m2_line = (f"🅱️ <b>الطريقة 2:</b> لم يدخلها البوت بالطريقة 1  مجدولة للدخول في شمعة "
-                           f"<b>{m2d}</b> بعد افتتاح الجلسة بـ {M2_ENTRY_DELAY_MIN} دقائق (وتُدار بنفس قواعد الطريقة 1).")
-            else:
-                rec['m2_state'] = 'SKIPPED'
-                rec['m2_reason'] = 'الطريقة 2 غير مفعّلة أو الرمز كريبتو'
+        if rec.get('entry_method') or _rv_already_traded_since(sym, sig_date):
+            rec['m2_state'] = 'SKIPPED'
+            rec['m2_reason'] = 'البوت دخلها بالفعل'
+        elif is_green and M1_GREEN_ENABLED and not is_crypto:
+            m1d = _rv_next_trading_day(nb_date)
+            rec['m2_state'] = 'PENDING'
+            rec['pending_method'] = 'M1'
+            rec['m2_day'] = m1d.isoformat()
+            m2_line = (f"🅰️ <b>الطريقة 1:</b> الدخول مجدول في شمعة <b>{m1d}</b> "
+                       f"بعد افتتاح الجلسة بـ {M2_ENTRY_DELAY_MIN} دقائق.")
         else:
             rec['m2_state'] = 'NOT_APPLICABLE'
     _rv_save()
@@ -11667,6 +11672,8 @@ def _rv_evaluate(key):
         msg = (
             f"🔴 <b>READY: الشمعة التالية بيع (حمراء)</b>\n"
             f"السهم: <b>{_html.escape(sym)}</b>\n"
+            f"{_rv_asset_line(sym)}\n"
+            f"{_rv_candle_counter(_rv_sorted_records())}\n"
             f"شمعة الإشارة: {sig_date} | إغلاقها: {sc:.4f}\n"
             f"الشمعة التالية: {nb_date} | إغلاقها: {nb_close:.4f} ({drop:+.2f}%)\n"
             f"{m2_line}"
@@ -11675,7 +11682,11 @@ def _rv_evaluate(key):
         except Exception as e: print(f"   ⚠️ ready_vault telegram: {e}")
         print(f"   🔴 READY vault ALERT {sym}: next close {nb_close:.4f} < signal close {sc:.4f}")
     else:
-        print(f"   🟢 READY vault {sym}: next close {nb_close:.4f} >= signal close {sc:.4f}")
+        if m2_line:
+            try: send_telegram(f"🟢 <b>READY: الشمعة التالية خضراء</b>\nالسهم: <b>{_html.escape(sym)}</b>\n"
+                               f"{_rv_asset_line(sym)}\n{_rv_candle_counter(_rv_sorted_records())}\n{m2_line}")
+            except Exception as e: print(f"   ⚠️ ready_vault telegram: {e}")
+        print(f"   🟢 READY vault {sym}: next close {nb_close:.4f} vs signal close {sc:.4f}")
 
 def _rv_check_due():
     now_ts = time.time()
@@ -11714,7 +11725,7 @@ def _rv_m2_finish(key, state, reason, notify=True):
     if notify:
         try:
             ic = "⚪" if state == 'SKIPPED' else "⏰"
-            send_telegram(f"{ic} <b>الطريقة 2  لم تُنفَّذ</b>\nالسهم: <b>{_html.escape(sym)}</b> | إشارة {sd}\nالسبب: {_html.escape(str(reason))}",
+            send_telegram(f"{ic} <b>الدخول المجدول لم يُنفَّذ</b>\nالسهم: <b>{_html.escape(sym)}</b> | إشارة {sd}\nالسبب: {_html.escape(str(reason))}",
                           disable_notification=True)
         except Exception:
             pass
@@ -11724,6 +11735,8 @@ def _rv_m2_process(key, now_et):
         r = dict(_ready_vault['records'].get(key) or {})
     if not r or r.get('m2_state') != 'PENDING':
         return
+    if r.get('pending_method') != 'M1':   # جدولة قديمة بالطريقة 2
+        _rv_m2_finish(key, 'SKIPPED', "الطريقة 2 معطّلة", notify=False); return
     sym = r['sym']
     sig_date = _parse_date(r['signal_bar_date'])
     m2_day = _parse_date(r.get('m2_day'))
@@ -11761,6 +11774,13 @@ def _rv_m2_process(key, now_et):
         _open_n = sum(1 for _t in open_trades.values() if (_t.get('qty_remaining') or 0) > 0)
     if MAX_OPEN_TRADES and MAX_OPEN_TRADES > 0 and _open_n >= MAX_OPEN_TRADES:
         _rv_m2_finish(key, 'SKIPPED', f"الحد الأقصى للصفقات المفتوحة ({_open_n}/{MAX_OPEN_TRADES})"); return
+    if SECTOR_DIVERSIFICATION_ENABLED:
+        _sec = _resolve_unified_sector(sym)
+        _cap = _sector_cap(_sec)
+        _why = (f"سقف القطاع {_sec}" if _cap > 0 and _open_sector_counts().get(_sec, 0) >= _cap
+                else _correlation_block(sym))
+        if _why:
+            _rv_m2_finish(key, 'SKIPPED', _why); return
 
     price = _get_latest_price(sym)
     if price is None or price <= 0:
@@ -11795,12 +11815,12 @@ def _rv_m2_process(key, now_et):
         ticket = generate_trade_id(sym)
         sc = float(r['signal_close']); nbc = float(r.get('next_bar_close') or 0)
         _entry_method_by_ticket[ticket] = (
-            'M2', f"شمعة الإشارة {sig_date} @ {sc:.4f} ثم شمعة حمراء {r.get('next_bar_date')} @ {nbc:.4f}")
+            'M1', f"شمعة الإشارة {sig_date} @ {sc:.4f} ثم شمعة خضراء {r.get('next_bar_date')} @ {nbc:.4f}")
         tp_price = round(price + max(TP_ATR_MULT * atr, price * 0.005), 4)
         _entry_ctx.bypass_lineage = True
         try:
             ok_exec, msg, info = execute_paper_trade(
-                sym, entry_estimate=price, tp_estimate=tp_price, sentiment=M2_TAG,
+                sym, entry_estimate=price, tp_estimate=tp_price, sentiment=M1_TAG,
                 fundamental_decision=fund_decision, notional_override=AUTO_BRIDGE_EXECUTE_NOTIONAL,
                 atr_at_entry=atr, ticket=ticket)
         except Exception as e:
@@ -11813,17 +11833,17 @@ def _rv_m2_process(key, now_et):
                 if w is not None: w['entry_fired'] = True
             except Exception:
                 pass
-            _rv_tag_trade(sym, info, 'M2', sig_date)
+            _rv_tag_trade(sym, info, 'M1', sig_date)
             entry_px = price
             try:
                 with _trades_lock:
                     entry_px = float((open_trades.get(sym) or {}).get('entry') or price)
             except Exception:
                 pass
-            _rv_mark_entered(sym, sig_date.isoformat(), 'M2', ticket, entry_px)
-            print(f"   ✅ M2 EXEC {sym} @ {entry_px:.4f} | ATR={atr:.4f} | ticket={ticket}")
+            _rv_mark_entered(sym, sig_date.isoformat(), 'M1', ticket, entry_px)
+            print(f"   ✅ M1 EXEC {sym} @ {entry_px:.4f} | ATR={atr:.4f} | ticket={ticket}")
             try:
-                _dlog(sym, 'EXECUTED', f"دخول الطريقة 2 (بعد شمعة حمراء) | إشارة {sig_date}", 'entry', entry_px)
+                _dlog(sym, 'EXECUTED', f"دخول الطريقة 1 (بعد شمعة خضراء) | إشارة {sig_date}", 'entry', entry_px)
             except Exception:
                 pass
             try: _remove_from_all_pipelines(sym, "executed_m2")
@@ -11841,7 +11861,7 @@ def _rv_m2_process(key, now_et):
         _rv_m2_finish(key, 'SKIPPED', f"فشل التنفيذ: {msg}")
 
 def _rv_m2_tick():
-    if not (READY_VAULT_ENABLED and M2_ENABLED):
+    if not (READY_VAULT_ENABLED and M1_GREEN_ENABLED):
         return
     now_et = datetime.now(ET)
     with _ready_vault_lock:
@@ -11876,6 +11896,37 @@ def _rv_method_stats():
         print(f"   ⚠️ rv_method_stats: {e}")
     return out
 
+# ─── اسم الأداة الكامل + السوق المدرجة فيه + العملة (عرض فقط) ───
+_rv_info_cache = {}
+_RV_EXCHANGES = {'NMS': 'NASDAQ', 'NGM': 'NASDAQ', 'NCM': 'NASDAQ', 'NYQ': 'NYSE',
+                 'PCX': 'NYSE Arca', 'ASE': 'NYSE American', 'BTS': 'Cboe BZX'}
+
+def _rv_asset_line(sym):
+    if sym in _rv_info_cache:
+        return _rv_info_cache[sym]
+    try:
+        info = yf.Ticker(_yf_symbol(sym)).info or {}
+    except Exception:
+        info = {}
+    name = info.get('longName') or info.get('shortName')
+    code = info.get('exchange')
+    market = _RV_EXCHANGES.get(code) or info.get('fullExchangeName') or code
+    currency = info.get('currency')
+    line = f"🏷 {name or 'غير متاح'} | السوق: {market or 'غير متاح'} | العملة: {currency or 'غير متاح'}"
+    line = _html.escape(line)
+    if name and market and currency:   # لا نحفظ النتيجة الناقصة حتى تعاد المحاولة
+        _rv_info_cache[sym] = line
+    return line
+
+def _rv_candle_counter(recs):
+    """عداد الشمعة التالية المنتهية: حمراء = إغلاقها أقل من إغلاق شمعة الإشارة، وإلا خضراء."""
+    done = [r for r in recs if r.get('next_bar_close') and float(r['signal_close']) > 0.001]
+    red = sum(1 for r in done if float(r['next_bar_close']) < float(r['signal_close']))
+    green = sum(1 for r in done if float(r['next_bar_close']) > float(r['signal_close']))
+    pct = lambda n: (n / len(done) * 100.0) if done else 0.0
+    return (f"🔴 شمعات حمراء انتهت: {red} ({pct(red):.1f}%)\n"
+            f"🟢 شمعات خضراء انتهت: {green} ({pct(green):.1f}%)")
+
 def _rv_state_text(r):
     st = r.get('status'); m2 = r.get('m2_state'); em = r.get('entry_method')
     nb = ""
@@ -11890,15 +11941,15 @@ def _rv_state_text(r):
     elif em == 'M2':
         ent = f"✅ دخل بالطريقة 2 @{float(r.get('entry_price') or 0):.2f}"
     elif m2 == 'PENDING':
-        ent = f"⏳ الطريقة 2 مجدولة {r.get('m2_day')}"
+        ent = f"⏳ الطريقة 1 مجدولة {r.get('m2_day')}"
     elif m2 == 'ENTERING':
-        ent = "🔄 الطريقة 2 قيد التنفيذ"
+        ent = "🔄 الطريقة 1 قيد التنفيذ"
     elif m2 in ('SKIPPED', 'MISSED'):
         ent = f"⚪ لم يدخل ({r.get('m2_reason') or m2})"
     else:
         ent = "لم يدخل بعد"
     icon = {'WATCHING': '🟡', 'RED_ALERTED': '🔴', 'GREEN_OK': '🟢', 'EXPIRED': '⏹'}.get(st, '•')
-    return f"{icon} <b>{_html.escape(r['sym'])}</b> | إشارة {r['signal_bar_date']} @{float(r['signal_close']):.2f}{nb}\n    {_html.escape(ent)}"
+    return f"{icon} <b>{_html.escape(r['sym'])}</b> | إشارة {r['signal_bar_date']} @{float(r['signal_close']):.2f}{nb}\n    {_rv_asset_line(r['sym'])}\n    {_html.escape(ent)}"
 
 def _rv_sorted_records():
     with _ready_vault_lock:
@@ -11924,7 +11975,8 @@ def _rv_build_page(page=0):
     c_green = sum(1 for r in recs if r.get('status') == 'GREEN_OK')
     c_pend = sum(1 for r in recs if r.get('m2_state') == 'PENDING')
     lines = [f"🗂️ <b>خزنة إشارات READY</b> | الإجمالي {total}",
-             f"🟡 بانتظار الشمعة التالية: {c_watch} | 🔴 شمعة بيع: {c_red} | 🟢 شمعة صاعدة: {c_green} | ⏳ طريقة 2 مجدولة: {c_pend}"]
+             f"🟡 بانتظار الشمعة التالية: {c_watch} | 🔴 شمعة بيع: {c_red} | 🟢 شمعة صاعدة: {c_green} | ⏳ دخول مجدول: {c_pend}"]
+    lines.append(_rv_candle_counter(recs))
     if page == 0:
         st = _rv_method_stats()
         for lbl, tag in (("🅰️ الطريقة 1", M1_TAG), ("🅱️ الطريقة 2", M2_TAG)):
@@ -11946,6 +11998,7 @@ def _rv_build_page(page=0):
     rows = [nav] if nav else []
     rows.append([{"text": "🔄 تحديث", "callback_data": f"rvault:pg:{page}"},
                  {"text": "📄 ملف CSV", "callback_data": "rvault:csv"}])
+    rows.append([{"text": "📊 عداد الشموع", "callback_data": "rvault:stats"}])
     return text, {"inline_keyboard": rows}
 
 def _rv_edit_text(message_id, text, kb):
@@ -11994,11 +12047,80 @@ def _rv_send_csv():
     except Exception as e:
         print(f"   ⚠️ rv csv: {e}")
 
+# ─────────────────────────── عداد الشموع التفصيلي (عرض فقط) ───────────────────────────
+def _rv_next_open(r):
+    """افتتاح الشمعة التالية؛ للسجلات القديمة نجلبه من البيانات. None لو غير متاح."""
+    if r.get('next_bar_open'):
+        return float(r['next_bar_open'])
+    try:
+        sym = r['sym']
+        is_crypto = _is_crypto(sym)
+        df, fstatus, _src = _fetch_fresh_bars_for_symbol(sym, is_crypto)
+        if df is None or df.empty or fstatus != "ok":
+            return None
+        for _, row in df.iterrows():
+            if _rv_bar_date(row['timestamp'], is_crypto).isoformat() == r.get('next_bar_date'):
+                op = float(row['open'])
+                with _ready_vault_lock:
+                    rec = _ready_vault['records'].get(f"{sym}|{r['signal_bar_date']}")
+                    if rec:
+                        rec['next_bar_open'] = op
+                return op
+    except Exception as e:
+        print(f"   ⚠️ rv next open {r.get('sym')}: {e}")
+    return None
+
+def _rv_build_stats_report():
+    recs = [r for r in _rv_sorted_records() if float(r.get('signal_close') or 0) > 0.001]
+    up, down, flat, rows, waiting = [], [], 0, [], []
+    for r in recs:
+        sym = r['sym']
+        sc = float(r['signal_close'])
+        ent = {'M1': '✅ دخل (طريقة 1)', 'M2': '✅ دخل (طريقة 2)'}.get(r.get('entry_method'), '⏳ لم يدخل')
+        try:
+            px = float(_get_latest_price(sym) or 0)
+        except Exception:
+            px = 0.0
+        now_txt = f"{(px / sc - 1) * 100:+.2f}%" if px > 0 else "غير متاح"
+        head = f"<b>{_html.escape(sym)}</b> | إشارة {r['signal_bar_date']} | {ent}"
+        if not r.get('next_bar_close'):
+            waiting.append(f"🟡 {head}\n    لا توجد نتيجة للشمعة التالية | الآن من الإشارة: {now_txt}")
+            continue
+        nc = float(r['next_bar_close'])
+        chg = (nc / sc - 1) * 100
+        if nc > sc:
+            up.append(chg); icon = '🟢'
+        elif nc < sc:
+            down.append(chg); icon = '🔴'
+        else:
+            flat += 1; icon = '⚪'
+        op = _rv_next_open(r)
+        size = f"{(nc / op - 1) * 100:+.2f}%" if op else "غير متاح"
+        rows.append(f"{icon} {head}\n    من الإشارة: {chg:+.2f}% | جسم الشمعة: {size} | الآن: {now_txt}")
+    _rv_save()
+    done = len(up) + len(down) + flat
+    pct = lambda n: (n / done * 100) if done else 0.0
+    avg = lambda v: (sum(v) / len(v)) if v else 0.0
+    lines = [f"📊 <b>عداد شموع READY</b> | الإشارات: {len(recs)} | لها نتيجة: {done}",
+             f"🟢 صعدت: {len(up)} ({pct(len(up)):.1f}%) | متوسط {avg(up):+.2f}%",
+             f"🔴 هبطت: {len(down)} ({pct(len(down)):.1f}%) | متوسط {avg(down):+.2f}%",
+             f"⚪ بدون تغير: {flat} ({pct(flat):.1f}%)",
+             ""]
+    return "\n".join(lines + rows + waiting)
+
+def _rv_send_stats():
+    try:
+        send_telegram(_rv_build_stats_report(), disable_notification=True)
+    except Exception as e:
+        print(f"   ⚠️ rv stats: {e}")
+
 def _rv_handle_callback(cq, data):
     parts = data.split(":")
     act = parts[1] if len(parts) > 1 else "open"
     _tg_answer_callback(cq.get("id"), "جاري عرض خزنة READY...")
-    if act == "csv":
+    if act == "stats":
+        threading.Thread(target=_rv_send_stats, daemon=True).start()
+    elif act == "csv":
         threading.Thread(target=_rv_send_csv, daemon=True).start()
     elif act == "pg":
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -12022,7 +12144,7 @@ def start_ready_vault():
             for k, r in _ready_vault['records'].items():
                 if r.get('m2_state') == 'ENTERING':
                     if r['sym'] in open_trades:
-                        r['m2_state'] = 'ENTERED'; r['entry_method'] = r.get('entry_method') or 'M2'
+                        r['m2_state'] = 'ENTERED'; r['entry_method'] = r.get('entry_method') or 'M1'
                     else:
                         r['m2_state'] = 'SKIPPED'
                         r['m2_reason'] = 'انقطع التشغيل أثناء التنفيذ  راجع Alpaca يدوياً (لن يُعاد الشراء)'
