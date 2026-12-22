@@ -45,10 +45,11 @@ from alpaca.data.enums import DataFeed, Adjustment
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import (
     MarketOrderRequest, LimitOrderRequest, GetOrdersRequest,
-    GetCalendarRequest, GetAssetsRequest
+    GetCalendarRequest, GetAssetsRequest,
+    StopLossRequest, ReplaceOrderRequest
 )
 from alpaca.trading.enums import (
-    OrderSide, TimeInForce, QueryOrderStatus, AssetClass, AssetStatus
+    OrderSide, TimeInForce, QueryOrderStatus, AssetClass, AssetStatus, OrderClass
 )
 import yfinance as yf
 import finnhub
@@ -9988,6 +9989,8 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
                         atr_at_entry=None, ticket=None):
     is_crypto = _is_crypto(ticker)
     now_et = datetime.now(ET)
+    if _m2s_has_open(ticker):
+        return (False, "temporary: يوجد بيع مفتوح على السهم (الطريقة 2)", None)
     _lok, _lwhy = _lineage_ok(ticker)
     if not _lok: return (False, f"no_lineage: {_lwhy}", None)
     if not is_crypto and not is_trading_day_safe(now_et.date()):
@@ -12296,7 +12299,7 @@ def _rv_build_stats_report():
              ""]
     gap_txt = _rv_gap_report(recs) + "\n\n" + _rv_short_sim_report(recs)
     _rv_save()
-    return "\n".join(lines + [gap_txt, ""] + rows + waiting)
+    return "\n".join([_m2s_results_report(), ""] + lines + [gap_txt, ""] + rows + waiting)
 
 def _rv_send_stats():
     try:
@@ -12321,6 +12324,206 @@ def _rv_handle_callback(cq, data):
 
 def ready_vault_summary(limit=30):
     return "\n".join(_rv_state_text(r) for r in _rv_sorted_records()[:limit])
+
+# ─────────────── الطريقة 2: بيع على المكشوف فعلي (الحساب التجريبي فقط) ───────────────
+M2_SHORT_ENABLED = True
+M2_SHORT_QTY = 1                  # عدد الأسهم الصحيحة لكل صفقة (الشورت لا يقبل الكسور)
+M2_SHORT_STOP_PCT = 0.03          # وقف 3% فوق سعر البيع (أمر فعلي عند Alpaca)
+M2_SHORT_ENTRY_WINDOW_MIN = 3     # الدخول خلال أول 3 دقائق من الافتتاح، بعدها لا دخول
+M2_SHORT_EXIT_BEFORE_SEC = 120    # إغلاق الصفقة قبل نهاية الجلسة بدقيقتين
+M2_SHORT_MAX_OPEN = 10
+_M2S_KV = 'm2_short_trades'
+_m2s_lock = threading.RLock()
+
+def _m2s_load():
+    raw = _kv_get(_M2S_KV)
+    return json.loads(raw) if raw else {}
+
+def _m2s_save(data):
+    _kv_set(_M2S_KV, json.dumps(data, ensure_ascii=False))
+
+def _m2s_has_open(sym):
+    with _m2s_lock:
+        return any(r['sym'] == sym and r['state'] in ('SENDING', 'OPEN') for r in _m2s_load().values())
+
+def _m2s_msg(text):
+    print(f"   🅱️ {text}")
+    send_telegram(f"🅱️ <b>{_h(MODE_TAG)} الطريقة 2 (بيع)</b>\n{_h(text)}", disable_notification=True)
+
+def _m2s_order(order_id):
+    o = trading.get_order_by_id(order_id)
+    return o, _order_status_str(o), float(o.filled_qty or 0), float(o.filled_avg_price or 0)
+
+def _m2s_position_qty(sym):
+    """كمية المركز في Alpaca (سالبة = بيع). يرفع خطأ لو تعذّر الجلب."""
+    for p in (trading.get_all_positions() or []):
+        if _normalize_alpaca_symbol(p.symbol) == sym:
+            return float(p.qty or 0)
+    return 0.0
+
+def _m2s_close_record(r, exit_px, reason):
+    r.update(state='CLOSED', exit=exit_px, reason=reason, closed_at=datetime.now(ET).isoformat())
+    if exit_px:
+        pct = (r['entry'] - exit_px) / r['entry'] * 100.0
+        _m2s_msg(f"{r['sym']}: أُغلقت ({reason}) | بيع {r['entry']:.2f} ← شراء {exit_px:.2f} | {pct:+.2f}%")
+    else:
+        _m2s_msg(f"{r['sym']}: أُغلقت خارج البوت، راجع سعر الإغلاق في Alpaca")
+
+def _m2s_enter(data, key, sym):
+    def skip(why):
+        data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': why}
+        _m2s_msg(f"{sym}: لم يدخل ({why})")
+    acct = trading.get_account()
+    if not acct.shorting_enabled or float(acct.equity or 0) < 2000:
+        return skip("الحساب لا يسمح بالشورت أو رأس المال أقل من 2000 دولار")
+    asset = trading.get_asset(sym)
+    if not (asset.shortable and asset.easy_to_borrow):
+        return skip("السهم غير متاح للاقتراض")
+    if _m2s_position_qty(sym) != 0 or sym in open_trades:
+        return skip("يوجد مركز مفتوح على السهم")
+    if sum(1 for r in data.values() if r['state'] in ('SENDING', 'OPEN')) >= M2_SHORT_MAX_OPEN:
+        return skip("وصل الحد الأقصى لصفقات البيع")
+    price = _get_latest_price(sym)
+    if not price or price <= 0:
+        return   # يعاد في الدورة التالية داخل نافذة الدخول
+    cid = f"m2s-{key.replace('|', '-')}"
+    data[key] = {'sym': sym, 'state': 'SENDING', 'cid': cid, 'qty': M2_SHORT_QTY,
+                 'day': datetime.now(ET).date().isoformat()}
+    _m2s_save(data)   # يُحفظ قبل الأمر لمنع التكرار
+    try:
+        order = trading.submit_order(MarketOrderRequest(
+            symbol=sym, qty=M2_SHORT_QTY, side=OrderSide.SELL, time_in_force=TimeInForce.GTC,
+            order_class=OrderClass.OTO, client_order_id=cid,
+            stop_loss=StopLossRequest(stop_price=round(price * (1 + M2_SHORT_STOP_PCT), 2))))
+    except Exception as e:
+        print(f"   ⚠️ m2 short submit {sym}: {e}")
+        return   # حالة SENDING تُحسم بالبحث برقم الأمر
+    data[key].update(state='OPEN', order_id=str(order.id))
+
+def _m2s_manage(r, secs_to_close):
+    if r['state'] == 'SENDING':
+        try:
+            o = trading.get_order_by_client_id(r['cid'])
+        except Exception as e:
+            if 'not found' in str(e).lower():
+                r.update(state='FAILED', reason='لم يصل الأمر إلى Alpaca')
+                _m2s_msg(f"{r['sym']}: فشل إرسال أمر البيع")
+            return
+        r.update(state='OPEN', order_id=str(o.id))
+    o, st, fq, fp = _m2s_order(r['order_id'])
+    legs = o.legs or []
+    if legs:
+        r['stop_id'] = str(legs[0].id)
+    if fq <= 0:
+        if st in ('canceled', 'rejected', 'expired'):
+            r.update(state='FAILED', reason=f'رُفض أمر البيع ({st})')
+            _m2s_msg(f"{r['sym']}: {r['reason']}")
+        return
+    r['entry'], r['qty'] = fp, fq
+    # هل ضرب الوقف؟
+    if r.get('stop_id'):
+        _, sst, sq, sp = _m2s_order(r['stop_id'])
+        if sst == 'filled':
+            return _m2s_close_record(r, sp, 'وقف 3%')
+        target = round(fp * (1 + M2_SHORT_STOP_PCT), 2)
+        if not r.get('stop_fixed') and sst in ('new', 'accepted'):
+            try:   # ضبط الوقف على سعر التنفيذ الفعلي
+                new = trading.replace_order_by_id(r['stop_id'], ReplaceOrderRequest(stop_price=target))
+                r.update(stop_id=str(new.id), stop_fixed=True)
+                return
+            except Exception as e:
+                print(f"   ⚠️ m2 stop adjust {r['sym']}: {e}")
+    if r.get('cover_id'):
+        _, cst, cq, cp = _m2s_order(r['cover_id'])
+        if cst == 'filled':
+            return _m2s_close_record(r, cp, r.get('cover_reason', 'إغلاق'))
+        if cst not in ('canceled', 'rejected', 'expired'):
+            return
+        r.pop('cover_id')
+    pos = _m2s_position_qty(r['sym'])
+    if pos >= 0:
+        return _m2s_close_record(r, 0.0, 'خارجي')
+    if secs_to_close is None:
+        return   # السوق مغلق
+    late = r['day'] < datetime.now(ET).date().isoformat()
+    # بعد إلغاء الوقف (أو انتهائه) لا يُترك المركز بلا حماية
+    stop_dead = bool(r.get('stop_id')) and _m2s_order(r['stop_id'])[1] in ('canceled', 'rejected', 'expired')
+    if not (late or stop_dead or secs_to_close <= M2_SHORT_EXIT_BEFORE_SEC):
+        return
+    if r.get('stop_id') and not stop_dead:
+        trading.cancel_order_by_id(r['stop_id'])
+        for _ in range(10):
+            if _m2s_order(r['stop_id'])[1] in ('canceled', 'filled', 'expired'):
+                break
+            time.sleep(0.5)
+        _, sst, _, sp = _m2s_order(r['stop_id'])
+        if sst == 'filled':
+            return _m2s_close_record(r, sp, 'وقف 3%')
+        if sst not in ('canceled', 'expired'):
+            return
+    try:
+        cover = trading.submit_order(MarketOrderRequest(
+            symbol=r['sym'], qty=min(r['qty'], abs(pos)), side=OrderSide.BUY, time_in_force=TimeInForce.DAY))
+        r['cover_id'] = str(cover.id)
+        r['cover_reason'] = 'قبل الإغلاق' if secs_to_close <= M2_SHORT_EXIT_BEFORE_SEC and not late else 'إغلاق احتياطي'
+    except Exception as e:
+        _notify_urgent(f"فشل إغلاق بيع {r['sym']} وقد يكون بلا وقف: {e}")
+
+def _m2s_tick():
+    clock = trading.get_clock()
+    now_et = datetime.now(ET)
+    secs = (clock.next_close - clock.timestamp).total_seconds() if clock.is_open else None
+    with _m2s_lock:
+        data = _m2s_load()
+        for r in data.values():
+            if r['state'] in ('SENDING', 'OPEN'):
+                try: _m2s_manage(r, secs)
+                except Exception as e: print(f"   ⚠️ m2 manage {r['sym']}: {e}")
+                _m2s_save(data)
+        since_open = now_et.hour * 60 + now_et.minute - (9 * 60 + 30)
+        if secs is None or not (0 <= since_open < M2_SHORT_ENTRY_WINDOW_MIN):
+            return
+        for rec in _rv_sorted_records():
+            sym, d = rec['sym'], _parse_date(rec.get('signal_bar_date'))
+            key = f"{sym}|{rec.get('signal_bar_date')}"
+            if d is None or _is_crypto(sym) or key in data or _rv_next_trading_day(d) != now_et.date():
+                continue
+            try: _m2s_enter(data, key, sym)
+            except Exception as e: print(f"   ⚠️ m2 enter {sym}: {e}")
+            _m2s_save(data)
+
+def _m2s_start():
+    if not M2_SHORT_ENABLED:
+        return
+    if IS_LIVE:
+        print("   🅱️ الطريقة 2 (بيع) مقفلة على الحساب الحقيقي")
+        return
+    def loop():
+        while True:
+            try: _m2s_tick()
+            except Exception as e: print(f"   ⚠️ m2 short loop: {e}")
+            time.sleep(10)
+    threading.Thread(target=loop, daemon=True).start()
+    print("   🅱️ الطريقة 2 (بيع فعلي، تجريبي) بدأت")
+
+def _m2s_results_report():
+    """النتائج الفعلية المغلقة: الطريقة 1 من سجل الخروج، والطريقة 2 من تنفيذات Alpaca. % بافتراض نفس المبلغ لكل صفقة."""
+    conn = sqlite3.connect(DB_NAME, timeout=10)
+    try:
+        rows = conn.execute("""SELECT SUM(e.pnl_usd) / SUM(e.entry_price * e.qty_sold) * 100
+                               FROM trade_exits e JOIN trades_audit a ON a.trade_id = e.trade_id
+                               WHERE a.status='CLOSED' GROUP BY e.trade_id""").fetchall()
+    finally:
+        conn.close()
+    m1 = [float(x[0]) for x in rows if x[0] is not None]
+    with _m2s_lock:
+        m2 = [(r['entry'] - r['exit']) / r['entry'] * 100.0 for r in _m2s_load().values()
+              if r['state'] == 'CLOSED' and r.get('exit')]
+    def line(title, v):
+        return (f"{title}: {len(v)} صفقة | كسب {sum(x for x in v if x > 0):+.2f}% | "
+                f"خسارة {sum(x for x in v if x < 0):+.2f}% | الصافي {sum(v):+.2f}%")
+    return "\n".join(["💰 <b>النتائج الفعلية المغلقة</b>", line("الطريقة 1 (شراء)", m1),
+                      line("الطريقة 2 (بيع)", m2), line("الاثنتان معاً", m1 + m2)])
 
 def start_ready_vault():
     global _ready_vault_started
@@ -12384,6 +12587,7 @@ def main():
     start_daily_performance_report()
     start_scanner_scheduler(interval_sec=SCANNER_INTERVAL_SEC)
     start_ready_vault()
+    _m2s_start()
     print(f"   ✅ جاهز {MODE_TAG}  open={len(open_trades)}/{_cap_txt()} hot_watch={len(watchlist)} confluence={len(bounce_watchlist)}")
     try:
         while True:
