@@ -210,7 +210,8 @@ BREAKEVEN_TRIGGER_ATR = 1.0      # يرفع الوقف لسعر الدخول ل�
 BREAKEVEN_SL_OFFSET_ATR = 0.1    # فوق الدخول شوية عشان يضمن ربح بسيط
 CATASTROPHIC_ATR_MULT = 8.0
 WICK_BUFFER_ATR = 0.3
-HARD_STOP_PCT = 0.25             # الكارثة 25% فقط هي الحماية الوحيدة في حالة النزول
+HARD_STOP_PCT = 0.03             # وقف خسارة الطريقة 1: 3% من سعر الدخول
+M2_SIM_STOP_PCT = 0.03           # وقف محاكاة الطريقة 2 (للرؤية فقط، لا أوامر): 3% فوق سعر البيع
 HARD_STOP_GAP_GUARD = True
 
 # ─── إعدادات تنويع القطاعات ومؤشر الأداء المثبت ───
@@ -12197,6 +12198,63 @@ def _rv_gap_report(recs):
         out.append(f"غير محسوبة (لا يوجد سعر افتتاح): {'، '.join(missing)}")
     return "\n".join(out)
 
+def _rv_next_high_low(r):
+    """أعلى وأدنى سعر في الشمعة التالية. None لو غير متاح."""
+    if r.get('next_bar_high') and r.get('next_bar_low'):
+        return float(r['next_bar_high']), float(r['next_bar_low'])
+    try:
+        sym = r['sym']
+        is_crypto = _is_crypto(sym)
+        df, fstatus, _src = _fetch_fresh_bars_for_symbol(sym, is_crypto)
+        if df is None or df.empty or fstatus != "ok":
+            return None
+        for _, row in df.iterrows():
+            if _rv_bar_date(row['timestamp'], is_crypto).isoformat() == r.get('next_bar_date'):
+                hi, lo = float(row['high']), float(row['low'])
+                with _ready_vault_lock:
+                    rec = _ready_vault['records'].get(f"{sym}|{r['signal_bar_date']}")
+                    if rec:
+                        rec['next_bar_high'], rec['next_bar_low'] = hi, lo
+                return hi, lo
+    except Exception as e:
+        print(f"   ⚠️ rv high/low {r.get('sym')}: {e}")
+    return None
+
+def _rv_short_sim_report(recs):
+    """محاكاة الطريقة 2 (عرض فقط): بيع عند افتتاح الشمعة التالية، وقف 3%، خروج عند إغلاقها."""
+    groups, missing = {}, 0
+    for r in recs:
+        if not r.get('next_bar_close'):
+            continue
+        op, hl = _rv_next_open(r), _rv_next_high_low(r)
+        if not op or not hl:
+            missing += 1; continue
+        hi, lo = hl
+        up = (hi / op - 1) * 100.0
+        down = (1 - lo / op) * 100.0
+        stopped = hi >= op * (1 + M2_SIM_STOP_PCT) - 1e-9
+        res = -M2_SIM_STOP_PCT * 100.0 if stopped else (op - float(r['next_bar_close'])) / op * 100.0
+        line = (f"  {_html.escape(r['sym'])} ({r['signal_bar_date']}): نزل {down:.2f}% | صعد {up:.2f}% | "
+                f"النتيجة {res:+.2f}%" + (" 🛑" if stopped else ""))
+        groups.setdefault(_rv_gap_type(op, float(r['signal_close'])), []).append((res, stopped, down, up, line))
+    out = [f"🧪 <b>الطريقة 2 (محاكاة فقط): بيع من الافتتاح، وقف {M2_SIM_STOP_PCT * 100:.0f}%، خروج بالإغلاق</b>"]
+    def summary(title, items):
+        n = len(items)
+        if not n:
+            return f"\n<b>{title}: 0</b>"
+        wins = sum(1 for x in items if x[0] > 0)
+        stops = sum(1 for x in items if x[1])
+        return (f"\n<b>{title}: {n}</b> | رابحة {wins} ({wins / n * 100:.1f}%) | ضرب الوقف {stops} ({stops / n * 100:.1f}%)\n"
+                f"متوسط النتيجة {sum(x[0] for x in items) / n:+.2f}% | متوسط أقصى نزول {sum(x[2] for x in items) / n:.2f}% "
+                f"| متوسط أقصى صعود {sum(x[3] for x in items) / n:.2f}%")
+    out.append(summary("كل الإشارات", [x for v in groups.values() for x in v]))
+    for gap, title in (('UP', '⬆️ فجوة لأعلى'), ('FLAT', '➡️ بدون فجوة'), ('DOWN', '⬇️ فجوة هبوط')):
+        out.append(summary(title, groups.get(gap, [])))
+        out += [x[4] for x in groups.get(gap, [])]
+    if missing:
+        out.append(f"\nغير محسوبة (بيانات ناقصة): {missing}")
+    return "\n".join(out)
+
 def _rv_build_stats_report():
     recs = [r for r in _rv_sorted_records() if float(r.get('signal_close') or 0) > 0.001]
     up, down, flat, rows, waiting = [], [], 0, [], []
@@ -12236,7 +12294,7 @@ def _rv_build_stats_report():
              f"🔴 حمراء: {len(down)} ({pct(len(down)):.1f}%) | متوسط {avg(down):+.2f}%",
              f"⚪ بلا جسم: {flat} ({pct(flat):.1f}%)",
              ""]
-    gap_txt = _rv_gap_report(recs)
+    gap_txt = _rv_gap_report(recs) + "\n\n" + _rv_short_sim_report(recs)
     _rv_save()
     return "\n".join(lines + [gap_txt, ""] + rows + waiting)
 
