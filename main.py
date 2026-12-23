@@ -2556,6 +2556,12 @@ def start_telegram_listener():
                         )
                         continue
 
+                    # تقرير كامل لسهم: /report IEO
+                    _parts = txt.split()
+                    if len(_parts) == 2 and _parts[0].lower() == "/report":
+                        threading.Thread(target=_send_symbol_report, args=(_parts[1].upper(),), daemon=True).start()
+                        continue
+
                     # 1) رقم 1 -> التقرير الفوري نصياً
                     if txt.lower() in ("1", "١", "/1", "/report", "/status"):
                         try:
@@ -6187,6 +6193,117 @@ def _levels_context(sym, price=None):
         return {'status': 'unavailable', 'reason': f'error:{str(e)[:60]}'}
 
 
+_signal_body_cache = {}
+
+def _signal_body(sym, sig_date):
+    """جسم شمعة الإشارة نفسها. None لو غير متاحة."""
+    key = (sym, sig_date)
+    if key not in _signal_body_cache:
+        df = _fetch_yfinance_bars(sym, n_bars=60)
+        if df is None or df.empty:
+            return None
+        for _, r in df.iterrows():
+            if _rv_bar_date(r['timestamp'], _is_crypto(sym)).isoformat() == sig_date:
+                o, c = float(r['open']), float(r['close'])
+                _signal_body_cache[key] = {'date': sig_date, 'size': round(abs(c - o), 4),
+                                           'pct': round(abs(c - o) / o * 100.0, 2),
+                                           'color': 'خضراء' if c >= o else 'حمراء'}
+    return _signal_body_cache.get(key)
+
+
+def _ready_body_ranking():
+    """أحدث شمعة إشارة لكل سهم في READY، مرتبة من أطول جسم (بالنسبة المئوية) لأقصر."""
+    latest = {}
+    for r in _rv_sorted_records():
+        if r['sym'] not in latest or r['signal_bar_date'] > latest[r['sym']]:
+            latest[r['sym']] = r['signal_bar_date']
+    out = []
+    for sym, d in latest.items():
+        try:
+            body = _signal_body(sym, d)
+            if body:
+                out.append((sym, body))
+        except Exception as e:
+            print(f"   ⚠️ signal body {sym}: {e}")
+    return sorted(out, key=lambda x: -x[1]['pct'])
+
+
+def _lv_extra(sym):
+    """جسم شمعة الإشارة وترتيبه بين READY، ومقاومة انكسرت بالإغلاق. للعرض والترتيب فقط."""
+    out = {'signal_body': None, 'broken_resistance': None}
+    try:
+        ranking = _ready_body_ranking()
+        for i, (s_, body) in enumerate(ranking, 1):
+            if s_ == sym:
+                out['signal_body'] = dict(body, rank=i, total=len(ranking))
+        loaded = _levels_load(sym)
+        df = _fetch_yfinance_bars(sym, n_bars=60)
+        if df is None or df.empty:
+            return out
+        df = filter_completed_bars(df, is_crypto=_is_crypto(sym))[0]
+        rows = df.tail(20)
+        closes = [float(x) for x in rows['close']]
+        if loaded and len(closes) >= 6:
+            last, before = closes[-1], min(closes[-6:-1])
+            broken = [z for z in loaded[0] if before <= z['high'] < last]
+            if broken:
+                z = max(broken, key=lambda z: z['high'])
+                out['broken_resistance'] = _lv_zone_out(z, (last / z['high'] - 1.0) * 100.0)
+    except Exception as e:
+        print(f"   ⚠️ lv extra {sym}: {e}")
+    return out
+
+
+def _bot_extra_lines(b):
+    out = []
+    sb, br = b.get('signal_body'), b.get('broken_resistance')
+    if sb:
+        out.append(f"   🕯️ جسم شمعة الإشارة {sb['date']}: {sb['size']:.2f}$ ({sb['pct']:.1f}%) {sb['color']} | الأطول رقم {sb['rank']} من {sb['total']} في READY")
+    else:
+        out.append("   🕯️ جسم شمعة الإشارة: غير متاح")
+    out.append(f"   🔁 مقاومة انكسرت وأصبحت دعم: {_h(_rep_zone(br))}" if br else "   🔁 لا توجد مقاومة مكسورة حديثاً")
+    return out
+
+
+def _bot_fallback_report(briefs, status_txt):
+    """ترتيب البوت عند فشل الذكاء الاصطناعي. عرض فقط: لا يغيّر خطة الدخول."""
+    score = lambda b: float(b.get('bot_rank_score') or 0)
+    def res_dist(b):
+        z = (b.get('levels_context') or {}).get('nearest_resistance')
+        return z['distance_pct'] if z else 999.0
+    buy = sorted(briefs, key=lambda b: (0 if b.get('broken_resistance') else 1, -score(b)))
+    body = lambda b: (b.get('signal_body') or {}).get('pct', 0)
+    sell = sorted(briefs, key=lambda b: (res_dist(b), -body(b), -score(b)))
+    lines = [f"🧮 <b>تحليل البوت (الذكاء الاصطناعي فشل)</b>", _h(str(status_txt)[:120]),
+             "ترتيب الشراء: " + _h("، ".join(b['symbol'] for b in buy)),
+             "ترتيب البيع: " + _h("، ".join(b['symbol'] for b in sell)), ""]
+    for i, b in enumerate(buy, 1):
+        lines += [_rep_candidate_block({'symbol': b['symbol'], 'decision': 'BOT', 'ai_rank': i}, b), ""]
+    _send_long_telegram(lines)
+
+
+def _send_symbol_report(sym):
+    try:
+        b = _gather_ai_candidate_brief(sym)
+        if (b.get('levels_context') or {}).get('status') != 'ok' and not b.get('signal_body'):
+            send_telegram(f"⚠️ لا توجد بيانات كافية للرمز {_h(sym)}")
+            return
+        with _state_lock:
+            item = dict((_daily_state.get('ai_plan') or {}).get(sym) or {})
+            meta = _daily_state.get('ai_plan_meta') or {}
+            if meta.get('date') != datetime.now(ET).date().isoformat():
+                item = {}
+        item = item or {'symbol': sym, 'decision': 'BOT', 'ai_rank': '-'}
+        lines = [_rep_candidate_block(item, b)]
+        for r in [x for x in _rv_sorted_records() if x['sym'] == sym][:3]:
+            lines.append(f"إشارة {r['signal_bar_date']} @{float(r['signal_close']):.2f}")
+            if r.get('next_bar_close'):
+                lines.append(f"   الشمعة التالية {r.get('next_bar_date')} | إغلاقها {float(r['next_bar_close']):.2f}")
+        _send_long_telegram(lines)
+    except Exception as e:
+        send_telegram(f"⚠️ تعذّر تقرير {_h(sym)}: {_h(str(e)[:100])}")
+
+
 # ───────────────────────────────────────────────────────────────────────────
 # قواعد الترتيب التي تُحقن في رسالة الذكاء الاصطناعي (إلزامية في الترتيب)
 # ───────────────────────────────────────────────────────────────────────────
@@ -6417,6 +6534,7 @@ def _gather_ai_candidate_brief(sym):
         'news_headlines': headlines,
     }
     brief['levels_context'] = _levels_context(sym, pre_px if (pre_px and pre_px > 0) else last_close)
+    brief.update(_lv_extra(sym))
     return brief
 def _ai_trade_history():
     out = {'open_trades': [], 'recent_closed_trades': []}
@@ -6662,10 +6780,14 @@ def run_ai_morning_filter(ready_syms):
     except Exception as e:
         parsed, status = None, f"gemini_exc: {str(e)[:120]}"
     if parsed is None:
+        try: _bot_fallback_report(briefs, status)
+        except Exception as e: print(f"   ⚠️ bot fallback: {e}")
         return False, {}, status
 
     raw_list = parsed.get('candidates') if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
     if not isinstance(raw_list, list):
+        try: _bot_fallback_report(briefs, "invalid_candidates_list")
+        except Exception as e: print(f"   ⚠️ bot fallback: {e}")
         return False, {}, "invalid_candidates_list"
 
     by_sym = {}
@@ -6677,7 +6799,7 @@ def run_ai_morning_filter(ready_syms):
     next_fallback_rank = 1
     for b in briefs:
         s = b['symbol']
-        raw_item = by_sym.get(s) or {'symbol': s, 'decision': 'APPROVE', 'ai_rank': 50 + next_fallback_rank, 'profit_mode': 'BALANCED', 'reason_ar': 'مرشح فني مقبول'}
+        raw_item = by_sym.get(s) or {'symbol': s, 'decision': 'APPROVE', 'ai_rank': 50 + next_fallback_rank, 'profit_mode': 'BALANCED', 'reason_ar': '⚠️ لم يقيّمه الذكاء الاصطناعي (تقييم البوت)'}
         next_fallback_rank += 1
         plan[s] = _sanitize_ai_plan_item(raw_item, b)
 
@@ -9249,6 +9371,8 @@ def _rep_candidate_block(it, b):
         em, act = "🎯", (f"انتظار تصحيح ≤ ${float(mx):.2f}" if mx else "انتظار تصحيح")
     else:
         em, act = "🚫", "مستبعد"
+    if dec == 'BOT':
+        em, act = "🧮", "تحليل البوت"
     t1_s = f" | أول هدف ${float(t1):.2f} [{pm}]" if t1 else f" | [{pm}]"
     out = [f"{em} <b>#{rk} {_h(sym)}</b> [{_h(_resolve_unified_sector(sym))}]  {act}{t1_s}"]
     if not b:
@@ -9279,6 +9403,7 @@ def _rep_candidate_block(it, b):
         f"   📈 جاب الافتتاح {_rep_num(b.get('premarket_gap_pct'), 2, '%')} | 5 أيام {_rep_num(b.get('ret_5d_pct'), 1, '%')} | "
         f"عن قمة 52 أسبوع {_rep_num(b.get('dist_from_52w_high_pct'), 1, '%')}"
     )
+    out.extend(_bot_extra_lines(b))
     heads = [str(h) for h in (b.get('news_headlines') or [])[:2]]
     fund = (b.get('fundamental') or {}).get('decision')
     out.append(f"   📰 <b>الأخبار:</b> {_NEWS_AR.get(str(b.get('news_vote') or 'NEUTRAL').upper(), '⚪ محايدة')} | فحص أساسي: {_h(fund or '-')}")
@@ -12545,6 +12670,43 @@ def _m2s_roll(data, key, r):
             r.update(state='SKIPPED', reason='فجوة هبوط ولم تغلق فوق الإشارة')
         return
 
+_m2s_rank_cache = {}
+
+def _m2s_rank_key(sym, sig_date, sig_close):
+    """(بُعد أقرب مقاومة مقرباً لخانة عشرية، سالب جسم شمعة الإشارة). غير المتاح في الآخر."""
+    ck = (sym, sig_date)
+    if ck in _m2s_rank_cache:
+        return _m2s_rank_cache[ck]
+    dist, body = 999.0, 0.0
+    try:
+        z = (_levels_context(sym, sig_close) or {}).get('nearest_resistance')
+        if z:
+            dist = round(float(z['distance_pct']), 1)
+        sb = _signal_body(sym, sig_date)
+        if sb:
+            body = sb['pct']
+    except Exception as e:
+        print(f"   ⚠️ m2 rank {sym}: {e}")
+    if dist < 999.0 and body > 0:
+        _m2s_rank_cache[ck] = (dist, -body)
+    return (dist, -body)
+
+def _m2s_candidates(data, today):
+    """مرشحو بيع اليوم: الأقرب للمقاومة أولاً، ثم الأطول شمعة إشارة."""
+    cands = {}
+    for key, r in data.items():
+        if r['state'] == 'PENDING' and r['day'] == today.isoformat():
+            cands[key] = (r['sym'], float(r['sig_close']))
+    for rec in _rv_sorted_records():
+        sym, d = rec['sym'], _parse_date(rec.get('signal_bar_date'))
+        key = f"{sym}|{rec.get('signal_bar_date')}"
+        if (d is None or _is_crypto(sym) or data.get(key, {}).get('state', 'ERROR') != 'ERROR'
+                or _rv_next_trading_day(d) != today):
+            continue
+        cands.setdefault(key, (sym, float(rec['signal_close'])))
+    order = sorted(cands, key=lambda k: _m2s_rank_key(cands[k][0], k.split('|', 1)[1], cands[k][1]))
+    return [(k, cands[k][0], cands[k][1]) for k in order]
+
 def _m2s_tick():
     clock = trading.get_clock()
     now_et = datetime.now(ET)
@@ -12562,34 +12724,26 @@ def _m2s_tick():
                 except Exception as e: print(f"   ⚠️ m2 roll {r['sym']}: {e}")
                 _m2s_save(data)
         since_open = now_et.hour * 60 + now_et.minute - (9 * 60 + 30)
+        today = now_et.date()
+        # الترتيب يُحسب قبل الافتتاح حتى لا يستهلك نافذة الدخول
+        if -30 <= since_open < 0:
+            _m2s_candidates(data, today)
+            return
         if secs is None or not (0 <= since_open < M2_SHORT_ENTRY_WINDOW_MIN):
             return
-        today = now_et.date()
-        # 1) إشارات منقولة من شمعة فجوة
-        for key, r in list(data.items()):
-            if r['state'] != 'PENDING' or r['day'] != today.isoformat():
-                continue
+        for key, sym, sig_close in _m2s_candidates(data, today):
+            prev = data.get(key)
             try:
-                _m2s_try_entry(data, key, r['sym'], r['sig_close'], today)
-            except Exception as e:
-                print(f"   ⚠️ m2 enter {r['sym']}: {e}")
-            if data[key]['state'] == 'ERROR':
-                data[key] = r   # تبقى معلّقة وتعاد المحاولة داخل نافذة الدخول
-            else:
-                data[key]['rolled'] = True
-            _m2s_save(data)
-        # 2) إشارات الخزنة
-        for rec in _rv_sorted_records():
-            sym, d = rec['sym'], _parse_date(rec.get('signal_bar_date'))
-            key = f"{sym}|{rec.get('signal_bar_date')}"
-            if (d is None or _is_crypto(sym) or data.get(key, {}).get('state', 'ERROR') != 'ERROR'
-                    or _rv_next_trading_day(d) != today):
-                continue
-            try: _m2s_try_entry(data, key, sym, float(rec['signal_close']), today)
+                _m2s_try_entry(data, key, sym, sig_close, today)
             except Exception as e:
                 print(f"   ⚠️ m2 enter {sym}: {e}")
-                if data.get(key, {}).get('state', 'ERROR') == 'ERROR':
+                if data.get(key, {}).get('state') in (None, 'PENDING'):
                     data[key] = {'sym': sym, 'state': 'ERROR', 'reason': 'خطأ أثناء الفحص', 'error': str(e)[:300]}
+            if prev and prev.get('rolled'):
+                if data[key]['state'] == 'ERROR':
+                    data[key] = prev   # تبقى معلّقة وتعاد المحاولة داخل نافذة الدخول
+                else:
+                    data[key]['rolled'] = True
             _m2s_save(data)
 
 def _m2s_start():
