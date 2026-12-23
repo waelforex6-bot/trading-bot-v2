@@ -1970,6 +1970,7 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
         {"text": "📄 CSV الخزنة", "callback_data": "rvault:csv"},
     ])
     rows.append([{"text": "📊 عداد الشموع", "callback_data": "rvault:stats"}])
+    rows.append([{"text": "📋 تفاصيل صفقات البيع", "callback_data": "rvault:m2"}])
     rows.append([
         {"text": "🏦 كشف Alpaca الرسمي (5)", "callback_data": "alpaca_stmt"},
     ])
@@ -12313,6 +12314,8 @@ def _rv_handle_callback(cq, data):
     _tg_answer_callback(cq.get("id"), "جاري عرض خزنة READY...")
     if act == "stats":
         threading.Thread(target=_rv_send_stats, daemon=True).start()
+    elif act == "m2":
+        threading.Thread(target=lambda: send_telegram(_m2s_details_report()), daemon=True).start()
     elif act == "csv":
         threading.Thread(target=_rv_send_csv, daemon=True).start()
     elif act == "pg":
@@ -12348,7 +12351,6 @@ def _m2s_has_open(sym):
 
 def _m2s_msg(text):
     print(f"   🅱️ {text}")
-    send_telegram(f"🅱️ <b>{_h(MODE_TAG)} الطريقة 2 (بيع)</b>\n{_h(text)}", disable_notification=True)
 
 def _m2s_order(order_id):
     o = trading.get_order_by_id(order_id)
@@ -12385,6 +12387,7 @@ def _m2s_enter(data, key, sym):
         return skip("وصل الحد الأقصى لصفقات البيع")
     price = _get_latest_price(sym)
     if not price or price <= 0:
+        data[key] = {'sym': sym, 'state': 'ERROR', 'reason': 'تعذّر جلب السعر'}
         return   # يعاد في الدورة التالية داخل نافذة الدخول
     cid = f"m2s-{key.replace('|', '-')}"
     data[key] = {'sym': sym, 'state': 'SENDING', 'cid': cid, 'qty': M2_SHORT_QTY,
@@ -12397,7 +12400,10 @@ def _m2s_enter(data, key, sym):
             stop_loss=StopLossRequest(stop_price=round(price * (1 + M2_SHORT_STOP_PCT), 2))))
     except Exception as e:
         print(f"   ⚠️ m2 short submit {sym}: {e}")
-        return   # حالة SENDING تُحسم بالبحث برقم الأمر
+        data[key]['error'] = str(e)[:300]
+        if getattr(e, 'status_code', None) in (400, 403, 422) and 'client_order_id' not in str(e):
+            data[key].update(state='FAILED', reason='رفضت Alpaca أمر البيع')
+        return   # غير المؤكد يبقى SENDING ويُحسم بالبحث برقم الأمر
     data[key].update(state='OPEN', order_id=str(order.id))
 
 def _m2s_manage(r, secs_to_close):
@@ -12486,10 +12492,14 @@ def _m2s_tick():
         for rec in _rv_sorted_records():
             sym, d = rec['sym'], _parse_date(rec.get('signal_bar_date'))
             key = f"{sym}|{rec.get('signal_bar_date')}"
-            if d is None or _is_crypto(sym) or key in data or _rv_next_trading_day(d) != now_et.date():
+            if (d is None or _is_crypto(sym) or data.get(key, {}).get('state', 'ERROR') != 'ERROR'
+                    or _rv_next_trading_day(d) != now_et.date()):
                 continue
             try: _m2s_enter(data, key, sym)
-            except Exception as e: print(f"   ⚠️ m2 enter {sym}: {e}")
+            except Exception as e:
+                print(f"   ⚠️ m2 enter {sym}: {e}")
+                if data.get(key, {}).get('state', 'ERROR') == 'ERROR':
+                    data[key] = {'sym': sym, 'state': 'ERROR', 'reason': 'خطأ أثناء الفحص', 'error': str(e)[:300]}
             _m2s_save(data)
 
 def _m2s_start():
@@ -12505,6 +12515,42 @@ def _m2s_start():
             time.sleep(10)
     threading.Thread(target=loop, daemon=True).start()
     print("   🅱️ الطريقة 2 (بيع فعلي، تجريبي) بدأت")
+
+def _m2s_details_report():
+    """حالة كل إشارة في الطريقة 2 وسبب عدم الدخول (الأحدث أولاً)."""
+    with _m2s_lock:
+        data = _m2s_load()
+    today = datetime.now(ET).date()
+    out = ["📋 <b>تفاصيل صفقات البيع (الطريقة 2)</b>"]
+    for rec in _rv_sorted_records()[:60]:
+        sym, sig = rec['sym'], rec.get('signal_bar_date')
+        d = _parse_date(sig)
+        if d is None or _is_crypto(sym):
+            continue
+        r = data.get(f"{sym}|{sig}")
+        if not r:
+            day = _rv_next_trading_day(d)
+            if day > today:
+                text = "⏳ تنتظر الافتتاح"
+            else:
+                text = "❔ لا يوجد سجل محاولة (البوت لم يكن شغالاً وقت الدخول، أو قبل إضافة الطريقة)"
+        else:
+            state = r['state']
+            if state == 'OPEN':
+                text = (f"🟠 مفتوحة | بيع {r['entry']:.2f} | وقف {r['entry'] * (1 + M2_SHORT_STOP_PCT):.2f}"
+                        if r.get('entry') else "🟠 أُرسل الأمر ولم يتأكد التنفيذ")
+            elif state == 'CLOSED':
+                text = f"✅ مغلقة ({r.get('reason')}) | بيع {r['entry']:.2f}"
+                if r.get('exit'):
+                    text += f" ← {r['exit']:.2f} | {(r['entry'] - r['exit']) / r['entry'] * 100:+.2f}%"
+            elif state == 'SENDING':
+                text = "🟠 الأمر غير مؤكد، جارٍ التحقق"
+            else:
+                text = f"❌ لم يدخل: {r.get('reason')}"
+            if r.get('error'):
+                text += f"\n   رد Alpaca/النظام: {_h(r['error'])}"
+        out.append(f"\n<b>{_h(sym)}</b> (إشارة {sig})\n{text}")
+    return "\n".join(out)
 
 def _m2s_results_report():
     """النتائج الفعلية المغلقة: الطريقة 1 من سجل الخروج، والطريقة 2 من تنفيذات Alpaca. % بافتراض نفس المبلغ لكل صفقة."""
