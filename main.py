@@ -44,7 +44,7 @@ from alpaca.data.timeframe import TimeFrame
 from alpaca.data.enums import DataFeed, Adjustment
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import (
-    MarketOrderRequest, LimitOrderRequest, GetOrdersRequest,
+    MarketOrderRequest, LimitOrderRequest, GetOrdersRequest, StopOrderRequest,
     GetCalendarRequest, GetAssetsRequest,
     StopLossRequest, ReplaceOrderRequest
 )
@@ -12548,6 +12548,55 @@ def _m2s_enter(data, key, sym):
         return   # غير المؤكد يبقى SENDING ويُحسم بالبحث برقم الأمر
     data[key].update(state='OPEN', order_id=str(order.id))
 
+def _m2s_ensure_stop(r, secs_to_close):
+    """بيع مسترجع من Alpaca: نتأكد إن عليه وقف 3% (أو نستخدم الوقف الموجود)."""
+    if r.get('stop_id'):
+        _, sst, _, sp = _m2s_order(r['stop_id'])
+        if sst == 'filled' or sst not in ('canceled', 'rejected', 'expired'):
+            return
+        r.pop('stop_id')
+    if r.get('cover_id'):
+        return
+    sym = r['sym']
+    for o in (trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[sym])) or []):
+        if str(o.side).lower().endswith('buy') and getattr(o, 'stop_price', None):
+            r['stop_id'] = str(o.id)
+            return
+    qty = min(r['qty'], abs(_m2s_position_qty(sym)))
+    if qty <= 0:
+        return
+    target = round(r['entry'] * (1 + M2_SHORT_STOP_PCT), 2)
+    price = _get_latest_price(sym)
+    try:
+        if price and price >= target:   # السعر تعدى الوقف بالفعل
+            if secs_to_close is None:
+                return
+            cover = trading.submit_order(MarketOrderRequest(
+                symbol=sym, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY))
+            r.update(cover_id=str(cover.id), cover_reason='وقف 3% (بعد الاسترجاع)')
+        else:
+            stop = trading.submit_order(StopOrderRequest(
+                symbol=sym, qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.GTC, stop_price=target))
+            r['stop_id'] = str(stop.id)
+    except Exception as e:
+        print(f"   ⚠️ m2 adopt stop {sym}: {e}")
+        if time.time() - r.get('warned', 0) > 600:
+            r['warned'] = time.time()
+            _notify_urgent(f"بيع {sym} بدون وقف، راجعه في Alpaca: {e}")
+
+def _m2s_adopt(data):
+    """أي بيع مفتوح في Alpaca وغير مسجل عند البوت يُسترجع ويُدار."""
+    known = {r['sym'] for r in data.values() if r['state'] in ('SENDING', 'OPEN')}
+    for pos in (trading.get_all_positions() or []):
+        sym = _normalize_alpaca_symbol(pos.symbol)
+        qty, avg = float(pos.qty or 0), float(pos.avg_entry_price or 0)
+        if qty >= 0 or avg <= 0 or sym in known or _is_crypto(sym):
+            continue
+        today = datetime.now(ET).date().isoformat()
+        data[f"{sym}|adopted-{datetime.now(ET).isoformat()}"] = {
+            'sym': sym, 'state': 'OPEN', 'adopted': True, 'entry': avg, 'qty': abs(qty), 'day': today}
+        _m2s_msg(f"{sym}: استرجعت بيع مفتوح من Alpaca | الكمية {abs(qty):g} | السعر {avg:.2f}")
+
 def _m2s_manage(r, secs_to_close):
     if r['state'] == 'SENDING':
         try:
@@ -12558,36 +12607,39 @@ def _m2s_manage(r, secs_to_close):
                 _m2s_msg(f"{r['sym']}: فشل إرسال أمر البيع")
             return
         r.update(state='OPEN', order_id=str(o.id))
-    o, st, fq, fp = _m2s_order(r['order_id'])
-    legs = o.legs or []
-    if legs:
-        r['stop_id'] = str(legs[0].id)
-    if fq <= 0:
-        if st in ('canceled', 'rejected', 'expired'):
-            r.update(state='FAILED', reason=f'رُفض أمر البيع ({st})')
-            _m2s_msg(f"{r['sym']}: {r['reason']}")
-        return
-    r['entry'], r['qty'] = fp, fq
-    # هل ضرب الوقف؟
-    if r.get('stop_id'):
-        _, sst, sq, sp = _m2s_order(r['stop_id'])
-        if sst == 'filled':
-            return _m2s_close_record(r, sp, 'وقف 3%')
-        target = round(fp * (1 + M2_SHORT_STOP_PCT), 2)
-        if not r.get('stop_fixed') and sst in ('new', 'accepted'):
-            try:   # ضبط الوقف على سعر التنفيذ الفعلي
-                new = trading.replace_order_by_id(r['stop_id'], ReplaceOrderRequest(stop_price=target))
-                r.update(stop_id=str(new.id), stop_fixed=True)
-                return
-            except Exception as e:
-                print(f"   ⚠️ m2 stop adjust {r['sym']}: {e}")
-    if r.get('cover_id'):
-        _, cst, cq, cp = _m2s_order(r['cover_id'])
-        if cst == 'filled':
-            return _m2s_close_record(r, cp, r.get('cover_reason', 'إغلاق'))
-        if cst not in ('canceled', 'rejected', 'expired'):
+    if r.get('adopted'):
+        _m2s_ensure_stop(r, secs_to_close)
+    else:
+        o, st, fq, fp = _m2s_order(r['order_id'])
+        legs = o.legs or []
+        if legs:
+            r['stop_id'] = str(legs[0].id)
+        if fq <= 0:
+            if st in ('canceled', 'rejected', 'expired'):
+                r.update(state='FAILED', reason=f'رُفض أمر البيع ({st})')
+                _m2s_msg(f"{r['sym']}: {r['reason']}")
             return
-        r.pop('cover_id')
+        r['entry'], r['qty'] = fp, fq
+        # هل ضرب الوقف؟
+        if r.get('stop_id'):
+            _, sst, sq, sp = _m2s_order(r['stop_id'])
+            if sst == 'filled':
+                return _m2s_close_record(r, sp, 'وقف 3%')
+            target = round(fp * (1 + M2_SHORT_STOP_PCT), 2)
+            if not r.get('stop_fixed') and sst in ('new', 'accepted'):
+                try:   # ضبط الوقف على سعر التنفيذ الفعلي
+                    new = trading.replace_order_by_id(r['stop_id'], ReplaceOrderRequest(stop_price=target))
+                    r.update(stop_id=str(new.id), stop_fixed=True)
+                    return
+                except Exception as e:
+                    print(f"   ⚠️ m2 stop adjust {r['sym']}: {e}")
+        if r.get('cover_id'):
+            _, cst, cq, cp = _m2s_order(r['cover_id'])
+            if cst == 'filled':
+                return _m2s_close_record(r, cp, r.get('cover_reason', 'إغلاق'))
+            if cst not in ('canceled', 'rejected', 'expired'):
+                return
+            r.pop('cover_id')
     pos = _m2s_position_qty(r['sym'])
     if pos >= 0:
         return _m2s_close_record(r, 0.0, 'خارجي')
@@ -12713,6 +12765,11 @@ def _m2s_tick():
     secs = (clock.next_close - clock.timestamp).total_seconds() if clock.is_open else None
     with _m2s_lock:
         data = _m2s_load()
+        try:
+            _m2s_adopt(data)
+            _m2s_save(data)
+        except Exception as e:
+            print(f"   ⚠️ m2 adopt: {e}")
         for r in data.values():
             if r['state'] in ('SENDING', 'OPEN'):
                 try: _m2s_manage(r, secs)
