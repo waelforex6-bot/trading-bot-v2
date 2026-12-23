@@ -2191,13 +2191,30 @@ def _close_position_manual(sym):
     fp = float(getattr(o, 'filled_avg_price', 0) or 0)
     if fq <= 0 or fp <= 0:
         return qty, 0.0, 0.0, avg, f"لم يتم التنفيذ (حالة الأمر: {st or 'غير معروفة'})"
-    _record_unsettled_sale(sym, fq, fp)
+    if qty > 0:
+        _record_unsettled_sale(sym, fq, fp)
     return qty, fq, fp, avg, ""
+
+def _manual_close_direct(sym, refresh_pinned_open=False, page=0):
+    """إغلاق مركز (شراء أو بيع) موجود في Alpaca وغير موجود في ذاكرة البوت."""
+    qty, fq, fp, avg, err = _close_position_manual(sym)
+    if err:
+        send_telegram(f"❌ <b>{_h(MODE_TAG)} فشل إغلاق {_h(sym)}</b>\nالسبب: {_h(err[:300])}")
+        return False
+    side = 1 if qty > 0 else -1
+    pct = (fp - avg) / avg * 100.0 * side if avg > 0 else 0.0
+    kind = 'شراء' if qty > 0 else 'بيع'
+    part = "" if fq >= abs(qty) - 1e-9 else f"\n⚠️ نُفذ جزء فقط: {fq:g} من {abs(qty):g}"
+    send_telegram(f"✅ <b>{_h(MODE_TAG)} أُغلقت {_h(sym)}</b> ({kind})\n"
+                  f"دخول {avg:.2f} | خروج {fp:.2f} | {pct:+.2f}%{part}")
+    if refresh_pinned_open:
+        _update_pinned_dashboard(force_new_pin=False, capture_snapshot=False, view='open', page=page)
+    return True
 
 def _manual_close_trade_from_telegram(sym, silent_only=False, refresh_pinned_open=False, page=0):
     lk = _trade_lock(sym)
     if not lk.acquire(timeout=30):
-        if not silent_only:
+        if True:
             send_telegram(f"⏳ <b>{_h(MODE_TAG)}</b> فيه عملية جارية على <b>{_h(sym)}</b> الآن  حاول الإغلاق بعد ثوانٍ.",
                           disable_notification=True)
         return False
@@ -2220,12 +2237,11 @@ def _manual_close_trade_unlocked(sym, silent_only=False, refresh_pinned_open=Fal
     with _manual_close_lock:
         with _trades_lock:
             t = open_trades.get(sym)
-            if not t or float(t.get('qty_remaining') or 0) <= 0:
-                if not silent_only:
-                    send_telegram(f"⚠️ <b>{_h(MODE_TAG)}</b> الصفقة <b>{_h(sym)}</b> غير موجودة أو أُغلقت بالفعل.", disable_notification=True)
-                return False
-            if t.get('_closing_manual'):
-                return False
+            in_memory = bool(t) and float(t.get('qty_remaining') or 0) > 0
+        if not in_memory:
+            return _manual_close_direct(sym, refresh_pinned_open, page)
+        with _trades_lock:
+            # نحن نمسك أقفال الإغلاق، فأي علامة _closing_manual قديمة هي عالقة
             t['_closing_manual'] = True
         try:
             _cancel_tp_if_any(t)
@@ -2253,7 +2269,7 @@ def _manual_close_trade_unlocked(sym, silent_only=False, refresh_pinned_open=Fal
             with _trades_lock:
                 if sym in open_trades:
                     open_trades[sym]['_closing_manual'] = False
-            if not silent_only:
+            if True:
                 send_telegram(f"❌ <b>{_h(MODE_TAG)} خطأ أثناء إغلاق {_h(sym)}</b>: {_h(str(e)[:150])}", disable_notification=True)
             return False
 
