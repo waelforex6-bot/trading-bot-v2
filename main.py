@@ -12351,6 +12351,7 @@ M2_SHORT_STOP_PCT = 0.03          # وقف 3% فوق سعر البيع (أمر �
 M2_SHORT_ENTRY_WINDOW_MIN = 3     # الدخول خلال أول 3 دقائق من الافتتاح، بعدها لا دخول
 M2_SHORT_EXIT_BEFORE_SEC = 120    # إغلاق الصفقة قبل نهاية الجلسة بدقيقتين
 M2_SHORT_MAX_OPEN = 10
+M2_SHORT_MAX_GAP_DOWN_PCT = 1.0   # فتح تحت إغلاق الإشارة بأكثر من 1% = لا بيع
 _M2S_KV = 'm2_short_trades'
 _m2s_lock = threading.RLock()
 
@@ -12491,6 +12492,59 @@ def _m2s_manage(r, secs_to_close):
     except Exception as e:
         _notify_urgent(f"فشل إغلاق بيع {r['sym']} وقد يكون بلا وقف: {e}")
 
+def _m2s_today_open(sym, today):
+    """افتتاح اليوم من Alpaca. None لو غير متاح بعد."""
+    global _stock_hist_client
+    try:
+        from alpaca.data.requests import StockSnapshotRequest
+        if _stock_hist_client is None:
+            _stock_hist_client = StockHistoricalDataClient(ALPACA_KEY, ALPACA_SECRET)
+        snap = _stock_hist_client.get_stock_snapshot(StockSnapshotRequest(symbol_or_symbols=[sym]))
+        bar = snap[sym].daily_bar
+        if bar and _rv_bar_date(bar.timestamp, False) == today and float(bar.open) > 0:
+            return float(bar.open)
+    except Exception as e:
+        print(f"   ⚠️ m2 open {sym}: {e}")
+    return None
+
+def _m2s_try_entry(data, key, sym, sig_close, today):
+    """القرار من الافتتاح: فجوة هبوط أكبر من الحد = لا بيع، غير ذلك بيع فوراً."""
+    op = _m2s_today_open(sym, today)
+    if op is None:
+        data[key] = {'sym': sym, 'state': 'ERROR', 'reason': 'تعذّر جلب الافتتاح'}
+        return
+    gap = (op / sig_close - 1.0) * 100.0
+    if gap < -M2_SHORT_MAX_GAP_DOWN_PCT:
+        data[key] = {'sym': sym, 'state': 'GAP_WAIT', 'sig_close': sig_close, 'day': today.isoformat(),
+                     'reason': f'فجوة هبوط {gap:.2f}%، لا بيع'}
+        _m2s_msg(f"{sym}: {data[key]['reason']}")
+        return
+    _m2s_enter(data, key, sym)
+
+def _m2s_roll(data, key, r):
+    """بعد اكتمال شمعة الفجوة: إغلاقها فوق الإشارة = تصبح هي شمعة الإشارة الجديدة."""
+    day = _parse_date(r['day'])
+    if _expected_bar_date(False) < day or time.time() - r.get('checked', 0) < 600:
+        return
+    r['checked'] = time.time()
+    sym = r['sym']
+    df, fstatus, _src = _fetch_fresh_bars_for_symbol(sym, False)
+    if df is None or df.empty or fstatus != "ok":
+        return
+    for _, row in df.iterrows():
+        if _rv_bar_date(row['timestamp'], False) != day:
+            continue
+        close = float(row['close'])
+        if close > r['sig_close']:
+            r.update(state='ROLLED', reason=f'فجوة هبوط، وانتقلت الإشارة إلى شمعة {day}')
+            data.setdefault(f"{sym}|{day.isoformat()}", {
+                'sym': sym, 'state': 'PENDING', 'rolled': True, 'sig_close': close,
+                'day': _rv_next_trading_day(day).isoformat()})
+            _m2s_msg(f"{sym}: إشارة جديدة من شمعة {day} | إغلاقها {close:.2f}")
+        else:
+            r.update(state='SKIPPED', reason='فجوة هبوط ولم تغلق فوق الإشارة')
+        return
+
 def _m2s_tick():
     clock = trading.get_clock()
     now_et = datetime.now(ET)
@@ -12502,16 +12556,36 @@ def _m2s_tick():
                 try: _m2s_manage(r, secs)
                 except Exception as e: print(f"   ⚠️ m2 manage {r['sym']}: {e}")
                 _m2s_save(data)
+        for key, r in list(data.items()):
+            if r['state'] == 'GAP_WAIT':
+                try: _m2s_roll(data, key, r)
+                except Exception as e: print(f"   ⚠️ m2 roll {r['sym']}: {e}")
+                _m2s_save(data)
         since_open = now_et.hour * 60 + now_et.minute - (9 * 60 + 30)
         if secs is None or not (0 <= since_open < M2_SHORT_ENTRY_WINDOW_MIN):
             return
+        today = now_et.date()
+        # 1) إشارات منقولة من شمعة فجوة
+        for key, r in list(data.items()):
+            if r['state'] != 'PENDING' or r['day'] != today.isoformat():
+                continue
+            try:
+                _m2s_try_entry(data, key, r['sym'], r['sig_close'], today)
+            except Exception as e:
+                print(f"   ⚠️ m2 enter {r['sym']}: {e}")
+            if data[key]['state'] == 'ERROR':
+                data[key] = r   # تبقى معلّقة وتعاد المحاولة داخل نافذة الدخول
+            else:
+                data[key]['rolled'] = True
+            _m2s_save(data)
+        # 2) إشارات الخزنة
         for rec in _rv_sorted_records():
             sym, d = rec['sym'], _parse_date(rec.get('signal_bar_date'))
             key = f"{sym}|{rec.get('signal_bar_date')}"
             if (d is None or _is_crypto(sym) or data.get(key, {}).get('state', 'ERROR') != 'ERROR'
-                    or _rv_next_trading_day(d) != now_et.date()):
+                    or _rv_next_trading_day(d) != today):
                 continue
-            try: _m2s_enter(data, key, sym)
+            try: _m2s_try_entry(data, key, sym, float(rec['signal_close']), today)
             except Exception as e:
                 print(f"   ⚠️ m2 enter {sym}: {e}")
                 if data.get(key, {}).get('state', 'ERROR') == 'ERROR':
@@ -12538,7 +12612,11 @@ def _m2s_details_report():
         data = _m2s_load()
     today = datetime.now(ET).date()
     out = ["📋 <b>تفاصيل صفقات البيع (الطريقة 2)</b>"]
-    for rec in _rv_sorted_records()[:60]:
+    recs = _rv_sorted_records()[:60]
+    known = {f"{x['sym']}|{x.get('signal_bar_date')}" for x in recs}
+    rolled = [{'sym': v['sym'], 'signal_bar_date': k.split('|', 1)[1]}
+              for k, v in data.items() if v.get('rolled') and k not in known]
+    for rec in rolled + recs:
         sym, sig = rec['sym'], rec.get('signal_bar_date')
         d = _parse_date(sig)
         if d is None or _is_crypto(sym):
@@ -12559,6 +12637,8 @@ def _m2s_details_report():
                 text = f"✅ مغلقة ({r.get('reason')}) | بيع {r['entry']:.2f}"
                 if r.get('exit'):
                     text += f" ← {r['exit']:.2f} | {(r['entry'] - r['exit']) / r['entry'] * 100:+.2f}%"
+            elif state == 'PENDING':
+                text = f"⏳ إشارة منقولة، تنتظر افتتاح {r['day']}"
             elif state == 'SENDING':
                 text = "🟠 الأمر غير مؤكد، جارٍ التحقق"
             else:
