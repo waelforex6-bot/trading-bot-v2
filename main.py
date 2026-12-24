@@ -12257,8 +12257,30 @@ def _rv_edit_text(message_id, text, kb):
         print(f"   ⚠️ rv edit: {e}")
         return False
 
+def _m2s_order_text():
+    """ترتيب دخول البيع في الافتتاح القادم (نفس الترتيب المستخدم في التنفيذ)."""
+    day = _rv_next_trading_day(last_completed_trading_date())
+    with _m2s_lock:
+        data = _m2s_load()
+    cands = _m2s_candidates(data, day)
+    if not cands:
+        return f"🅱️ <b>ترتيب البيع ({day})</b>\nلا توجد إشارات في الانتظار."
+    out = [f"🅱️ <b>ترتيب البيع ({day})</b>"]
+    for i, (key, sym, sig_close) in enumerate(cands, 1):
+        dist, neg_body = _m2s_rank_key(sym, key.split('|', 1)[1], sig_close)
+        d_txt = f"{dist:.1f}%" if dist < 999 else "غير متاح"
+        b_txt = f"{-neg_body:.1f}%" if neg_body else "غير متاح"
+        out.append(f"{i}. <b>{_h(sym)}</b> | مقاومة {d_txt} | شمعة {b_txt}")
+    out.append("⚠️ فجوة هبوط أكبر من 1% = لا بيع.")
+    return "\n".join(out)
+
 def _rv_send_vault_page(page=0, edit_msg_id=None):
     try:
+        if page == 0 and not edit_msg_id:
+            try:
+                _send_long_telegram(_m2s_order_text().split("\n"), disable_notification=True)
+            except Exception as e:
+                print(f"   ⚠️ m2 order view: {e}")
         text, kb = _rv_build_page(page)
         if edit_msg_id:
             if _rv_edit_text(edit_msg_id, text, kb):
