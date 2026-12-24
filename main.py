@@ -184,6 +184,9 @@ except NameError:
     _BASE_DIR = os.getcwd()
 def _stable_path(fname):
     """مسار ثابت بجوار السكربت؛ ولو كان الملف القديم موجوداً في مجلد التشغيل فقط نستخدمه (ترحيل آمن)."""
+    vol = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH")   # Volume في Railway لو مضاف
+    if vol:
+        return os.path.join(vol, fname)
     p = os.path.join(_BASE_DIR, fname)
     if os.path.exists(p) or not os.path.exists(fname):
         return p
@@ -6199,7 +6202,9 @@ def _signal_body(sym, sig_date):
     """جسم شمعة الإشارة نفسها. None لو غير متاحة."""
     key = (sym, sig_date)
     if key not in _signal_body_cache:
-        df = _fetch_yfinance_bars(sym, n_bars=60)
+        df, fstatus, _src = _fetch_fresh_bars_for_symbol(sym, _is_crypto(sym))   # Alpaca أولاً
+        if df is None or df.empty or fstatus != "ok":
+            df = _fetch_yfinance_bars(sym, n_bars=60)   # احتياطي
         if df is None or df.empty:
             return None
         for _, r in df.iterrows():
@@ -6213,10 +6218,14 @@ def _signal_body(sym, sig_date):
 
 def _ready_body_ranking():
     """أحدث شمعة إشارة لكل سهم في READY، مرتبة من أطول جسم (بالنسبة المئوية) لأقصر."""
-    latest = {}
-    for r in _rv_sorted_records():
-        if r['sym'] not in latest or r['signal_bar_date'] > latest[r['sym']]:
-            latest[r['sym']] = r['signal_bar_date']
+    # شموع الإشارة الصالحة فقط: آخر شمعة مقفولة (ومنها الإشارات المنقولة بالفجوة)
+    last = last_completed_trading_date().isoformat()
+    latest = {r['sym']: last for r in _rv_sorted_records()
+              if r['signal_bar_date'] == last and not _is_crypto(r['sym'])}
+    with _m2s_lock:
+        for key, r in _m2s_load().items():
+            if r['state'] == 'PENDING' and key.split('|', 1)[1] == last:
+                latest[r['sym']] = last
     out = []
     for sym, d in latest.items():
         try:
@@ -6260,7 +6269,7 @@ def _bot_extra_lines(b):
     if sb:
         out.append(f"   🕯️ جسم شمعة الإشارة {sb['date']}: {sb['size']:.2f}$ ({sb['pct']:.1f}%) {sb['color']} | الأطول رقم {sb['rank']} من {sb['total']} في READY")
     else:
-        out.append("   🕯️ جسم شمعة الإشارة: غير متاح")
+        out.append("   🕯️ لا توجد إشارة صالحة على آخر شمعة")
     out.append(f"   🔁 مقاومة انكسرت وأصبحت دعم: {_h(_rep_zone(br))}" if br else "   🔁 لا توجد مقاومة مكسورة حديثاً")
     return out
 
