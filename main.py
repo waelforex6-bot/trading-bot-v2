@@ -1940,7 +1940,8 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
                 pct = float(it.get('unrealized_pct') or 0.0)
                 em = "🟢" if pct >= 0 else "🔴"
                 rows.append([
-                    {"text": f"{em} إغلاق يدوي {s} ({pct:+.2f}%)", "callback_data": f"pin_close_ask:{s}:{page}"}
+                    {"text": f"{em} إغلاق يدوي {s} ({pct:+.2f}%)", "callback_data": f"pin_close_ask:{s}:{page}"},
+                    {"text": f"📈 {s}", "callback_data": f"chart:{s}"}
                 ])
             if max_p > 0:
                 nav_p = []
@@ -2161,7 +2162,8 @@ def _send_open_trades_menu():
             lines.append(f"{em} <b>{_h(sym)}</b> | {pct:+.2f}% (${it['unrealized_usd']:+.2f}) | "
                          f"بيع {it['entry']:.4f} ➔ {it['price']:.4f} | كمية {_fmt_qty(it['qty_rem'])}\n"
                          f"   🟥 {_resistance_text(sym, it['price'])}")
-            keyboard.append([{"text": f"{em} إغلاق بيع {sym} ({pct:+.2f}%)", "callback_data": f"close_ask:{sym}"}])
+            keyboard.append([{"text": f"{em} إغلاق بيع {sym} ({pct:+.2f}%)", "callback_data": f"close_ask:{sym}"},
+                             {"text": f"📈 {sym}", "callback_data": f"chart:{sym}"}])
         send_telegram("\n".join(lines), reply_markup={"inline_keyboard": keyboard})
     with _trades_lock:
         ot = [(sym, dict(t)) for sym, t in open_trades.items() if float(t.get('qty_remaining') or 0) > 0]
@@ -2199,7 +2201,8 @@ def _send_open_trades_menu():
                 f"دخول {entry:.4f} ➔ {px:.4f} | كمية {_fmt_qty(qty)} | {_h(_mode_of(t))}"
             )
             keyboard.append([
-                {"text": f"🔴 إغلاق {sym} ({pnl_pct:+.2f}%)", "callback_data": f"close_ask:{sym}"}
+                {"text": f"🔴 إغلاق {sym} ({pnl_pct:+.2f}%)", "callback_data": f"close_ask:{sym}"},
+                {"text": f"📈 {sym}", "callback_data": f"chart:{sym}"}
             ])
         send_telegram("\n".join(lines), reply_markup={"inline_keyboard": keyboard})
 
@@ -2484,6 +2487,10 @@ def start_telegram_listener():
                             print(f"   ℹ️ [TG] تجاهل زر من chat_id مختلف: {chat_id}")
                             continue
                         data = str(cq.get("data") or "")
+
+                        if data.startswith(("chart:", "chartr:", "charts:")):
+                            _chart_handle_callback(cq, data)
+                            continue
 
                         if data.startswith("rvault:"):
                             _rv_handle_callback(cq, data)
@@ -12327,6 +12334,9 @@ def _rv_build_page(page=0):
     if page > 0: nav.append({"text": "◀️ السابق", "callback_data": f"rvault:pg:{page - 1}"})
     if page < pages - 1: nav.append({"text": "التالي ▶️", "callback_data": f"rvault:pg:{page + 1}"})
     rows = [nav] if nav else []
+    syms = list(dict.fromkeys(r["sym"] for r in chunk))
+    for i in range(0, len(syms), 3):
+        rows.append([{"text": f"📈 {x}", "callback_data": f"chart:{x}"} for x in syms[i:i + 3]])
     rows.append([{"text": "🔄 تحديث", "callback_data": f"rvault:pg:{page}"},
                  {"text": "📄 ملف CSV", "callback_data": "rvault:csv"}])
     rows.append([{"text": "📊 عداد الشموع", "callback_data": "rvault:stats"}])
@@ -12362,6 +12372,234 @@ def _m2s_order_text():
         out.append(f"{i}. <b>{_h(sym)}</b> | مقاومة {d_txt} | شمعة {b_txt}")
     out.append("⚠️ فجوة هبوط أكبر من 1% = لا بيع.")
     return "\n".join(out)
+
+# ═══════════════ شارت READY الحي: شموع حقيقية + دعم/مقاومة + سهم الإشارة (عرض فقط، لا يرسل أوامر) ═══════════════
+CHART_LIVE_SEC = 10          # تحديث الشارت المفتوح كل 10 ثواني
+CHART_LIVE_MAX_MIN = 10      # يتوقف التحديث التلقائي بعد 10 دقائق (حدود تيليجرام)
+CHART_BARS = 60
+_chart_lock = threading.RLock()
+_chart_cache = {}
+_chart_live = {'mid': None, 'sym': None, 'until': 0}
+_chart_thread_started = False
+
+def _chart_signal_date(sym):
+    """(تاريخ شمعة الإشارة، إغلاقها أو None). صفقة مفتوحة أولاً، ثم الخزنة، ثم انتقال فجوة الهبوط."""
+    with _trades_lock:
+        t = dict(open_trades.get(sym) or {})
+    if t and float(t.get('qty_remaining') or 0) > 0:
+        d = _parse_date((t.get('origin') or {}).get('signal_bar'))
+        return d, None      # صفقة بلا إشارة موثقة = بلا سهم
+    with _m2s_lock:
+        data = _m2s_load()
+    short_keys = [k for k, r in data.items() if r['sym'] == sym and r['state'] in ('SENDING', 'OPEN')]
+    if short_keys:
+        return _parse_date(short_keys[-1].split('|', 1)[1]), None   # البيع المسترجع بلا تاريخ = بلا سهم
+    recs = [r for r in _rv_sorted_records() if r['sym'] == sym]
+    if not recs:
+        return None, None
+    d = _parse_date(recs[0]['signal_bar_date'])
+    close = float(recs[0].get('signal_close') or 0) or None
+    for _ in range(10):
+        r = data.get(f"{sym}|{d.isoformat()}") if d else None
+        if not r or r.get('state') != 'ROLLED':
+            break
+        d, close = _parse_date(r.get('day')), None
+    return d, close
+
+def _chart_bars(sym):
+    c = _chart_cache.get(sym)
+    if c and time.time() - c[0] < 60:
+        return c[1].copy()
+    df = _fetch_yfinance_bars(sym, n_bars=CHART_BARS + 30)
+    if df is None or df.empty:
+        return None
+    df = df.sort_values('timestamp').reset_index(drop=True)
+    df['d'] = [_rv_bar_date(x, _is_crypto(sym)) for x in df['timestamp']]
+    _chart_cache[sym] = (time.time(), df)
+    return df.copy()
+
+def _generate_ready_chart(sym):
+    """يرجع (مسار الصورة، الشرح) أو (None, سبب)."""
+    if not MATPLOTLIB_OK:
+        return None, "مكتبة الرسم غير متاحة"
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+    full = _chart_bars(sym)
+    if full is None:
+        return None, "تعذّر جلب الشموع"
+    crypto = _is_crypto(sym)
+    done_date = last_completed_crypto_date() if crypto else last_completed_trading_date()
+    px = _get_latest_price(sym)
+    forming = full['d'].iloc[-1] > done_date
+    if forming and px and (crypto or _is_regular_market_open()):
+        i = full.index[-1]
+        full.loc[i, 'close'] = px
+        full.loc[i, 'high'] = max(full.loc[i, 'high'], px)
+        full.loc[i, 'low'] = min(full.loc[i, 'low'], px)
+    px = float(px or full['close'].iloc[-1])
+    sig_date, sig_close = _chart_signal_date(sym)
+    df = full.tail(CHART_BARS).reset_index(drop=True)
+    n = len(df)
+    done = df[df['d'] <= done_date]
+
+    fig = Figure(figsize=(10, 6), facecolor='#0b1120')
+    ax = fig.add_axes([0.04, 0.09, 0.84, 0.84], facecolor='#111827')
+    for i, r in df.iterrows():
+        col = '#22c55e' if r['close'] >= r['open'] else '#ef4444'
+        live = r['d'] > done_date
+        ax.vlines(i, r['low'], r['high'], color=col, linewidth=1)
+        ax.add_patch(Rectangle((i - 0.35, min(r['open'], r['close'])), 0.7,
+                               max(abs(r['close'] - r['open']), px * 0.0005),
+                               facecolor='none' if live else col, edgecolor=col, linewidth=1.2))
+    lo_y, hi_y = float(df['low'].min()), float(df['high'].max())
+
+    def tag(y, text, col, style='-'):
+        nonlocal lo_y, hi_y
+        lo_y, hi_y = min(lo_y, y), max(hi_y, y)
+        ax.axhline(y, color=col, linestyle=style, linewidth=1)
+        ax.text(1.005, y, text, transform=ax.get_yaxis_transform(), color=col, fontsize=8, va='center')
+
+    cap = [f"📈 <b>{_h(sym)}</b> | السعر الآن: <b>{px:.2f}</b>"]
+    ctx = _levels_context(sym, px) or {}
+    for key, col, en, ar in (('nearest_resistance', '#ef4444', 'R', 'أقرب مقاومة'),
+                             ('nearest_support', '#22c55e', 'S', 'أقرب دعم')):
+        z = ctx.get(key)
+        if not z:
+            cap.append(f"{ar}: غير متاح")
+            continue
+        ax.axhspan(z['from'], z['to'], color=col, alpha=0.18)
+        level = z['from'] if en == 'R' else z['to']
+        tag(level, f"{en} {level:.2f}", col)
+        cap.append(f"{'🟥' if en == 'R' else '🟩'} {ar}: {z['from']:.2f} - {z['to']:.2f}")
+
+    hit = df.index[df['d'] == sig_date].tolist() if sig_date else []
+    if sig_date:
+        row = full[full['d'] == sig_date]
+        if sig_close is None and not row.empty:
+            sig_close = float(row['close'].iloc[0])
+    if hit:
+        i = hit[0]
+        y = float(df['low'].iloc[i])
+        ax.annotate('READY', xy=(i, y), xytext=(0, -34), textcoords='offset points', ha='center',
+                    color='#facc15', fontweight='bold',
+                    arrowprops=dict(facecolor='#facc15', edgecolor='#facc15', width=3, headwidth=10))
+        lo_y -= (hi_y - lo_y) * 0.1
+        cap.append(f"🟡 شمعة الإشارة: {sig_date} | إغلاقها {sig_close:.2f}")
+    else:
+        cap.append("🟡 لا توجد شمعة إشارة موثقة ضمن الشارت")
+
+    # كسر المقاومة التي كانت فوق الإشارة: مؤكد بإغلاق شمعة مكتملة فقط
+    loaded = _levels_load(sym)
+    if hit and loaded:
+        above = sorted((z for z in loaded[0] if z['high'] >= sig_close), key=lambda z: z['high'])
+        if above:
+            top = float(above[0]['high'])
+            after = done[(done['d'] > sig_date) & (done['close'] > top)]
+            if not after.empty:
+                b = after.index[0]
+                tag(top, f"BROKEN {top:.2f}", '#38bdf8', '--')
+                ax.plot(b, df['high'].iloc[b] * 1.006, marker='*', color='#38bdf8', markersize=13)
+                held = "والسعر ما زال فوقها" if px > top else "لكن السعر رجع تحتها"
+                cap.append(f"✅ كسر المقاومة {top:.2f} بإغلاق {df['d'].iloc[b]} {held}")
+            elif px > top:
+                tag(top, f"TESTING {top:.2f}", '#f59e0b', '--')
+                cap.append(f"⏳ السعر فوق {top:.2f} لكن لا يوجد إغلاق مؤكد بعد")
+            else:
+                cap.append(f"⛔ لم يكسر مقاومة الإشارة {top:.2f}")
+
+    with _trades_lock:
+        t = dict(open_trades.get(sym) or {})
+    if t and float(t.get('qty_remaining') or 0) > 0:
+        entry, tp = float(t.get('entry') or 0), float(t.get('tp') or 0)
+        if entry > 0:
+            tag(entry, f"ENTRY {entry:.2f}", '#ffffff', '-.')
+            cap.append(f"🔵 دخولنا (شراء): {entry:.2f} | {(px / entry - 1) * 100:+.2f}%")
+        if tp > 0:
+            tag(tp, f"TP {tp:.2f}", '#a78bfa', ':')
+    else:
+        with _m2s_lock:
+            shorts = [r for r in _m2s_load().values() if r['sym'] == sym and r['state'] == 'OPEN' and r.get('entry')]
+        if shorts:
+            entry = float(shorts[-1]['entry'])
+            tag(entry, f"SHORT {entry:.2f}", '#ffffff', '-.')
+            tag(entry * (1 + M2_SHORT_STOP_PCT), f"STOP {entry * (1 + M2_SHORT_STOP_PCT):.2f}", '#f97316', ':')
+            cap.append(f"🔵 دخولنا (بيع): {entry:.2f} | {(entry - px) / entry * 100:+.2f}%")
+
+    tag(px, f"NOW {px:.2f}", '#60a5fa', '--')
+    pad = (hi_y - lo_y) * 0.05
+    ax.set_ylim(lo_y - pad, hi_y + pad)
+    ax.set_xlim(-1, n)
+    ticks = list(range(0, n, max(1, n // 7)))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([df['d'].iloc[i].strftime('%d %b') for i in ticks])
+    ax.tick_params(colors='#94a3b8', labelsize=8)
+    ax.grid(alpha=0.12)
+    ax.set_title(f"{sym}  1D" + ("  (hollow candle = still forming)" if forming else ""), color='#f8fafc')
+    if not forming and not crypto and _is_regular_market_open():
+        cap.append("⚠️ شمعة اليوم غير متاحة من مصدر البيانات حالياً")
+    cap.append(f"🕒 {datetime.now(ET):%Y-%m-%d %H:%M:%S} ET")
+    out = _stable_path(f"ready_chart_{sym.replace('/', '')}.png")
+    _save_fig_atomic(fig, out)
+    return out, "\n".join(cap)
+
+def _chart_kb(sym):
+    return {"inline_keyboard": [[{"text": "🔄 تحديث", "callback_data": f"chartr:{sym}"},
+                                 {"text": "⏹ إيقاف", "callback_data": "charts:"}]]}
+
+def _chart_show(sym, message_id=None):
+    try:
+        with _chart_lock:
+            path, cap = _generate_ready_chart(sym)
+            if not path:
+                send_telegram(f"⚠️ {_h(sym)}: {_h(cap)}", disable_notification=True)
+                return
+            if message_id:
+                ok, _ = _edit_telegram_media_photo(message_id, path, cap, reply_markup=_chart_kb(sym))
+            else:
+                ok, message_id = _send_telegram_photo(path, cap, reply_markup=_chart_kb(sym))
+            if ok:
+                _chart_live.update(mid=message_id, sym=sym, until=time.time() + CHART_LIVE_MAX_MIN * 60)
+                _chart_start_live()
+    except Exception as e:
+        print(f"   ⚠️ ready chart {sym}: {e}")
+
+def _chart_start_live():
+    global _chart_thread_started
+    if _chart_thread_started:
+        return
+    _chart_thread_started = True
+    def loop():
+        while True:
+            time.sleep(CHART_LIVE_SEC)
+            try:
+                with _chart_lock:
+                    mid, sym = _chart_live['mid'], _chart_live['sym']
+                    if not mid or time.time() > _chart_live['until']:
+                        continue
+                    if not (_is_crypto(sym) or _is_regular_market_open()):
+                        continue
+                    path, cap = _generate_ready_chart(sym)
+                    if path:
+                        ok, why = _edit_telegram_media_photo(mid, path, cap, reply_markup=_chart_kb(sym))
+                        if not ok:
+                            print(f"   ⚠️ chart live {sym}: {why}")
+                            if 'Too Many Requests' in str(why):
+                                time.sleep(30)
+                            elif 'not found' in str(why):
+                                _chart_live['mid'] = None
+            except Exception as e:
+                print(f"   ⚠️ chart live: {e}")
+    threading.Thread(target=loop, daemon=True).start()
+
+def _chart_handle_callback(cq, data):
+    act, _, sym = data.partition(":")
+    if act == "charts":
+        _chart_live['mid'] = None
+        _tg_answer_callback(cq.get("id"), "تم إيقاف التحديث")
+        return
+    _tg_answer_callback(cq.get("id"), "جاري رسم الشارت...")
+    mid = (cq.get("message") or {}).get("message_id") if act == "chartr" else None
+    threading.Thread(target=_chart_show, args=(sym, mid), daemon=True).start()
 
 def _rv_send_vault_page(page=0, edit_msg_id=None):
     try:
