@@ -2050,6 +2050,19 @@ def _short_items():
         })
     return out
 
+def _resistance_text(sym, price):
+    """سعر أقرب مقاومة فوق السعر الحالي (لو السعر داخل المنطقة نعرض سقفها)."""
+    try:
+        z = (_levels_context(sym, price) or {}).get('nearest_resistance')
+        if not z:
+            return "أقرب مقاومة: غير متاحة"
+        lo, hi = float(z['from']), float(z['to'])
+        level = lo if lo > price else hi
+        return f"أقرب مقاومة عند {level:.2f} (المنطقة {lo:.2f} - {hi:.2f})"
+    except Exception as e:
+        print(f"   ⚠️ resistance {sym}: {e}")
+        return "أقرب مقاومة: غير متاحة"
+
 def _with_short_items(d):
     """نسخة للعرض فقط: لا تغيّر إحصائيات البوت ولا المطابقة."""
     items = list(d.get('open_items') or []) + _short_items()
@@ -2146,7 +2159,8 @@ def _send_open_trades_menu():
             sym, pct = it['ticker'], it['unrealized_pct']
             em = "🟢" if pct >= 0 else "🔴"
             lines.append(f"{em} <b>{_h(sym)}</b> | {pct:+.2f}% (${it['unrealized_usd']:+.2f}) | "
-                         f"بيع {it['entry']:.4f} ➔ {it['price']:.4f} | كمية {_fmt_qty(it['qty_rem'])}")
+                         f"بيع {it['entry']:.4f} ➔ {it['price']:.4f} | كمية {_fmt_qty(it['qty_rem'])}\n"
+                         f"   🟥 {_resistance_text(sym, it['price'])}")
             keyboard.append([{"text": f"{em} إغلاق بيع {sym} ({pct:+.2f}%)", "callback_data": f"close_ask:{sym}"}])
         send_telegram("\n".join(lines), reply_markup={"inline_keyboard": keyboard})
     with _trades_lock:
@@ -12849,7 +12863,7 @@ def _m2s_roll(data, key, r):
 _m2s_rank_cache = {}
 
 def _m2s_rank_key(sym, sig_date, sig_close):
-    """(بُعد أقرب مقاومة مقرباً لخانة عشرية، سالب جسم شمعة الإشارة). غير المتاح في الآخر."""
+    """(سالب جسم شمعة الإشارة، بُعد أقرب مقاومة). أطول جسم أولاً."""
     ck = (sym, sig_date)
     if ck in _m2s_rank_cache:
         return _m2s_rank_cache[ck]
@@ -12864,11 +12878,11 @@ def _m2s_rank_key(sym, sig_date, sig_close):
     except Exception as e:
         print(f"   ⚠️ m2 rank {sym}: {e}")
     if dist < 999.0 and body > 0:
-        _m2s_rank_cache[ck] = (dist, -body)
-    return (dist, -body)
+        _m2s_rank_cache[ck] = (-body, dist)
+    return (-body, dist)
 
 def _m2s_candidates(data, today):
-    """مرشحو بيع اليوم: الأقرب للمقاومة أولاً، ثم الأطول شمعة إشارة."""
+    """مرشحو بيع اليوم: الأطول شمعة إشارة أولاً، ثم الأقرب للمقاومة."""
     cands = {}
     for key, r in data.items():
         if r['state'] == 'PENDING' and r['day'] == today.isoformat():
