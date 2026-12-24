@@ -1895,6 +1895,8 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
                 ((float(t.get('last_price') or t.get('last_bar_close') or t.get('entry') or 0) / float(t.get('entry') or 1)) - 1.0) * 100.0
                 if float(t.get('entry') or 0) > 0 else 0.0
             )} for s, t in open_trades.items() if float(t.get('qty_remaining') or 0) > 0]
+        if active_tab == "open":
+            open_items += _short_items()
 
     n_cand = len(cand_items)
     n_open = len(open_items)
@@ -2032,6 +2034,33 @@ def _short_positions_lines():
         out.append(f"• <b>{_h(sym)}</b> {qty:g} | دخول {entry:.2f} | الآن {px:.2f} | {pct:+.2f}% ({pl:+.2f}$)")
     return out
 
+def _short_items():
+    """صفقات البيع المفتوحة من Alpaca بنفس شكل عناصر الشراء (للعرض والأزرار)."""
+    out = []
+    for sym, p in _alpaca_positions_map().items():
+        if p['qty'] >= 0:
+            continue
+        qty, avg = abs(p['qty']), p['avg']
+        cost = avg * qty
+        out.append({
+            'ticker': sym, 'sector': _resolve_unified_sector(sym), 'entry': avg, 'price': p['px'],
+            'qty_rem': qty, 'unrealized_usd': p['upl'],
+            'unrealized_pct': (p['upl'] / cost * 100.0) if cost > 0 else 0.0,
+            'partial_realized_usd': 0.0, 'status_txt': 'SHORT',
+        })
+    return out
+
+def _with_short_items(d):
+    """نسخة للعرض فقط: لا تغيّر إحصائيات البوت ولا المطابقة."""
+    items = list(d.get('open_items') or []) + _short_items()
+    wins = [x for x in items if x['unrealized_usd'] >= 0]
+    losses = [x for x in items if x['unrealized_usd'] < 0]
+    return dict(d, open_items=sorted(items, key=lambda x: x['unrealized_pct'], reverse=True),
+                open_wins_n=len(wins), open_losses_n=len(losses),
+                open_wins_usd=sum(x['unrealized_usd'] for x in wins),
+                open_losses_usd=sum(x['unrealized_usd'] for x in losses),
+                open_unrlzd_usd=sum(x['unrealized_usd'] for x in items))
+
 def _build_telegram_status_report():
     lines = [f"📊 <b>{_h(MODE_TAG)} التقرير الفوري (أمر 1)</b>", ""]
     with _trades_lock:
@@ -2107,11 +2136,23 @@ def _build_telegram_status_report():
 
 def _send_open_trades_menu():
     """أمر 2: عرض الصفقات المفتوحة مع أزرار إغلاق يدوي لكل صفقة."""
-    _send_long_telegram(_short_positions_lines(), disable_notification=True)
+    shorts = _short_items()
+    for idx in range(0, len(shorts), 15):
+        batch = shorts[idx:idx + 15]
+        lines = [f"🔴 <b>{_h(MODE_TAG)} صفقات البيع المكشوف المفتوحة ({len(shorts)})</b>",
+                 "<i>اضغط على زر أي رمز لإغلاقه يدوياً (شراء للتغطية):</i>", ""]
+        keyboard = []
+        for it in batch:
+            sym, pct = it['ticker'], it['unrealized_pct']
+            em = "🟢" if pct >= 0 else "🔴"
+            lines.append(f"{em} <b>{_h(sym)}</b> | {pct:+.2f}% (${it['unrealized_usd']:+.2f}) | "
+                         f"بيع {it['entry']:.4f} ➔ {it['price']:.4f} | كمية {_fmt_qty(it['qty_rem'])}")
+            keyboard.append([{"text": f"{em} إغلاق بيع {sym} ({pct:+.2f}%)", "callback_data": f"close_ask:{sym}"}])
+        send_telegram("\n".join(lines), reply_markup={"inline_keyboard": keyboard})
     with _trades_lock:
         ot = [(sym, dict(t)) for sym, t in open_trades.items() if float(t.get('qty_remaining') or 0) > 0]
     if not ot:
-        send_telegram(f"📭 <b>{_h(MODE_TAG)} الصفقات المفتوحة (أمر 2)</b>\nلا توجد صفقات مفتوحة حالياً.")
+        send_telegram(f"📭 <b>{_h(MODE_TAG)} صفقات الشراء (أمر 2)</b>\nلا توجد صفقات شراء مفتوحة حالياً.")
         return
 
     pos_map = _alpaca_positions_map()
@@ -2153,6 +2194,17 @@ def _ask_close_confirmation(sym):
     with _trades_lock:
         t = dict(open_trades.get(sym) or {})
     if not t or float(t.get('qty_remaining') or 0) <= 0:
+        sh = next((x for x in _short_items() if x['ticker'] == sym), None)
+        if sh:
+            kb = {"inline_keyboard": [[
+                {"text": f"✅ تأكيد إغلاق {sym}", "callback_data": f"close_ok:{sym}"},
+                {"text": "↩️ إلغاء",             "callback_data": f"close_cancel:{sym}"}]]}
+            send_telegram(f"⚠️ <b>{_h(MODE_TAG)} تأكيد إغلاق البيع المكشوف — {_h(sym)}</b>\n"
+                          f"• الكمية: {_fmt_qty(sh['qty_rem'])}\n"
+                          f"• البيع: {sh['entry']:.4f} ➔ الحالي: {sh['price']:.4f}\n"
+                          f"• الربح/الخسارة: <b>{sh['unrealized_pct']:+.2f}% (${sh['unrealized_usd']:+.2f})</b>\n\n"
+                          f"هل تريد إرسال أمر شراء سوق لتغطية <b>{_h(sym)}</b> الآن؟", reply_markup=kb)
+            return
         send_telegram(f"⚠️ <b>{_h(MODE_TAG)}</b> الصفقة <b>{_h(sym)}</b> غير موجودة أو أُغلقت بالفعل.")
         return
     entry = float(t.get('entry') or 0)
@@ -2262,7 +2314,8 @@ def _manual_close_trade_unlocked(sym, silent_only=False, refresh_pinned_open=Fal
             t = open_trades.get(sym)
             in_memory = bool(t) and float(t.get('qty_remaining') or 0) > 0
         if not in_memory:
-            return _manual_close_direct(sym, refresh_pinned_open, page)
+            with _m2s_lock:
+                return _manual_close_direct(sym, refresh_pinned_open, page)
         with _trades_lock:
             # نحن نمسك أقفال الإغلاق، فأي علامة _closing_manual قديمة هي عالقة
             t['_closing_manual'] = True
@@ -4414,7 +4467,7 @@ def _generate_open_trades_chart_png(d, page=0, confirm_close_sym=None, out_path=
                      fontsize=9.3, color='#cbd5e1')
 
             if confirm_close_sym:
-                ax.text(0.5, 0.95, f"CONFIRM MANUAL MARKET SELL FOR: {confirm_close_sym} (Click Confirm or Cancel below)",
+                ax.text(0.5, 0.95, f"CONFIRM MANUAL MARKET CLOSE FOR: {confirm_close_sym} (Click Confirm or Cancel below)",
                         ha='center', va='center', fontsize=10, fontweight='bold', color='#f59e0b', transform=ax.transAxes)
 
             if chunk:
@@ -4590,6 +4643,8 @@ def _update_pinned_dashboard(force_new_pin=False, capture_snapshot=True, view="m
         _tg_current_view['tab'] = view
         _tg_current_view['page'] = int(page or 0)
         d = _collect_performance_dashboard_data(capture_snapshot=capture_snapshot)
+        if view == "open":
+            d = _with_short_items(d)
         if view == "sectors":
             ok_img = _generate_sectors_chart_png(d, PERF_CHART_FILE)
         elif view == "candidates":
