@@ -2014,6 +2014,24 @@ def _trade_open_status_label(t):
     bars = int(t.get('bars_held') or 0)
     return f"Hold {bars}/{GRACE_PERIOD_BARS}b [{pm}]"
 
+def _short_positions_lines():
+    """البيع المفتوح من Alpaca مباشرة (بدون أي ملف محفوظ)."""
+    try:
+        shorts = [p for p in (trading.get_all_positions() or []) if float(p.qty or 0) < 0]
+    except Exception as e:
+        return [f"🔴 تعذّر جلب البيع من Alpaca: {_h(str(e)[:80])}"]
+    if not shorts:
+        return ["🔴 <b>صفقات الهبوط: لا توجد في Alpaca</b>"]
+    out = [f"🔴 <b>صفقات الهبوط المفتوحة: {len(shorts)}</b>"]
+    for p in shorts:
+        sym = _normalize_alpaca_symbol(p.symbol)
+        qty, entry = abs(float(p.qty)), float(p.avg_entry_price or 0)
+        px = float(p.current_price or 0)
+        pl = float(p.unrealized_pl or 0)
+        pct = (entry - px) / entry * 100.0 if entry and px else 0.0
+        out.append(f"• <b>{_h(sym)}</b> {qty:g} | دخول {entry:.2f} | الآن {px:.2f} | {pct:+.2f}% ({pl:+.2f}$)")
+    return out
+
 def _build_telegram_status_report():
     lines = [f"📊 <b>{_h(MODE_TAG)} التقرير الفوري (أمر 1)</b>", ""]
     with _trades_lock:
@@ -2021,7 +2039,8 @@ def _build_telegram_status_report():
     _pos_map_r = _alpaca_positions_map()
     _tracked_syms = set(s for s, _ in ot)
     _untracked = [(s, pm) for s, pm in _pos_map_r.items() if pm['qty'] > 0 and s not in _tracked_syms]
-    lines.append(f"📂 <b>الصفقات المفتوحة: {len(ot) + len(_untracked)}/{_cap_txt()}</b> <i>(الأسعار والأرباح من Alpaca)</i>")
+    lines.extend(_short_positions_lines() + [""])
+    lines.append(f"📂 <b>صفقات الشراء المفتوحة: {len(ot) + len(_untracked)}/{_cap_txt()}</b> <i>(الأسعار والأرباح من Alpaca)</i>")
     if ot or _untracked:
         for sym, t in ot[:25]:
             entry = float(t.get('entry') or 0)
@@ -2088,6 +2107,7 @@ def _build_telegram_status_report():
 
 def _send_open_trades_menu():
     """أمر 2: عرض الصفقات المفتوحة مع أزرار إغلاق يدوي لكل صفقة."""
+    _send_long_telegram(_short_positions_lines(), disable_notification=True)
     with _trades_lock:
         ot = [(sym, dict(t)) for sym, t in open_trades.items() if float(t.get('qty_remaining') or 0) > 0]
     if not ot:
@@ -12628,6 +12648,20 @@ def _m2s_adopt(data):
             'sym': sym, 'state': 'OPEN', 'adopted': True, 'entry': avg, 'qty': abs(qty), 'day': today}
         _m2s_msg(f"{sym}: استرجعت بيع مفتوح من Alpaca | الكمية {abs(qty):g} | السعر {avg:.2f}")
 
+def _m2s_free_qty(sym):
+    """يلغي أوامر الشراء المفتوحة على السهم (ومنها الوقف). True لو لم يبق شيء يحجز الكمية."""
+    def open_buys():
+        orders = trading.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[sym])) or []
+        return [o for o in orders if str(o.side).lower().endswith('buy')]
+    for o in open_buys():
+        try: trading.cancel_order_by_id(str(o.id))
+        except Exception as e: print(f"   ⚠️ m2 cancel {sym}: {e}")
+    for _ in range(10):
+        if not open_buys():
+            return True
+        time.sleep(0.5)
+    return False
+
 def _m2s_manage(r, secs_to_close):
     if r['state'] == 'SENDING':
         try:
@@ -12664,13 +12698,13 @@ def _m2s_manage(r, secs_to_close):
                     return
                 except Exception as e:
                     print(f"   ⚠️ m2 stop adjust {r['sym']}: {e}")
-        if r.get('cover_id'):
-            _, cst, cq, cp = _m2s_order(r['cover_id'])
-            if cst == 'filled':
-                return _m2s_close_record(r, cp, r.get('cover_reason', 'إغلاق'))
-            if cst not in ('canceled', 'rejected', 'expired'):
-                return
-            r.pop('cover_id')
+    if r.get('cover_id'):
+        _, cst, cq, cp = _m2s_order(r['cover_id'])
+        if cst == 'filled':
+            return _m2s_close_record(r, cp, r.get('cover_reason', 'إغلاق'))
+        if cst not in ('canceled', 'rejected', 'expired'):
+            return
+        r.pop('cover_id')
     pos = _m2s_position_qty(r['sym'])
     if pos >= 0:
         return _m2s_close_record(r, 0.0, 'خارجي')
@@ -12692,13 +12726,17 @@ def _m2s_manage(r, secs_to_close):
             return _m2s_close_record(r, sp, 'وقف 3%')
         if sst not in ('canceled', 'expired'):
             return
+    if not _m2s_free_qty(r['sym']):
+        return   # ما زال محجوزاً، يعاد في الدورة التالية
     try:
         cover = trading.submit_order(MarketOrderRequest(
             symbol=r['sym'], qty=min(r['qty'], abs(pos)), side=OrderSide.BUY, time_in_force=TimeInForce.DAY))
         r['cover_id'] = str(cover.id)
         r['cover_reason'] = 'قبل الإغلاق' if secs_to_close <= M2_SHORT_EXIT_BEFORE_SEC and not late else 'إغلاق احتياطي'
     except Exception as e:
-        _notify_urgent(f"فشل إغلاق بيع {r['sym']} وقد يكون بلا وقف: {e}")
+        if time.time() - r.get('warned', 0) > 600:
+            r['warned'] = time.time()
+            _notify_urgent(f"فشل إغلاق بيع {r['sym']} وقد يكون بلا وقف: {e}")
 
 def _m2s_today_open(sym, today):
     """افتتاح اليوم من Alpaca. None لو غير متاح بعد."""
