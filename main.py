@@ -12393,14 +12393,7 @@ def _chart_signal_date(sym):
         data = _m2s_load()
     short_keys = [k for k, r in data.items() if r['sym'] == sym and r['state'] in ('SENDING', 'OPEN')]
     if short_keys:
-        d = _parse_date(short_keys[-1].split('|', 1)[1])
-        if d is None:   # بيع مسترجع من Alpaca: إشارة الخزنة التي يوم دخولها التالي = يوم الصفقة
-            day = data[short_keys[-1]].get('day')
-            for rec in _rv_sorted_records():
-                x = _parse_date(rec.get('signal_bar_date'))
-                if rec['sym'] == sym and x and _rv_next_trading_day(x).isoformat() == day:
-                    return x, float(rec.get('signal_close') or 0) or None
-        return d, None
+        return _parse_date(short_keys[-1].split('|', 1)[1]), None   # البيع المسترجع بلا تاريخ = بلا سهم
     recs = [r for r in _rv_sorted_records() if r['sym'] == sym]
     if not recs:
         return None, None
