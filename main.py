@@ -12611,6 +12611,56 @@ def _chart_bars(sym):
     _chart_cache[sym] = (time.time(), df)
     return df.copy()
 
+def _chart_zones(done, px, support):
+    """مناطق العرض فقط: (مقاومة, دعم, قاع الإبطال) بدون أي تداخل. لا تؤثر على قرارات الدخول."""
+    if done.empty:
+        return None, None, None
+    done = done.reset_index(drop=True)
+    atr = _lv_atr(done)
+    if not atr > 0:
+        atr = px * 0.02
+    highs, lows = done['high'].tolist(), done['low'].tolist()
+
+    # المقاومة: حول أعلى قمة فعلية في الشارت (لا تُرسم لو السعر فوقها)
+    res, start = None, max(0, len(done) - 20)
+    top = max(highs)
+    if top > px:
+        res = (top - 0.75 * atr, top)
+        start = max(i for i, h in enumerate(highs) if h >= res[0])   # آخر لمسة للقمة
+
+    # الدعم: دائماً تحت السعر الحالي وتحت المقاومة
+    ceil = px - 0.6 * atr
+    if res:
+        ceil = min(ceil, res[0] - 0.5 * atr)
+    if support and support[0] < ceil:
+        lo, hi = support[0], min(support[1], ceil)
+    else:
+        piv = [l for i, l in enumerate(lows)
+               if l == min(lows[max(0, i - 2):i + 3]) and l < ceil]
+        base = max(piv) if piv else None
+        lo, hi = (base, min(base + 0.75 * atr, ceil)) if base is not None else (None, None)
+    sup = None
+    if lo is not None:
+        sup = (max(lo, hi - atr), hi)
+        if sup[1] - sup[0] < 0.4 * atr:
+            sup = (sup[1] - 0.4 * atr, sup[1])
+
+    # الإبطال: أعمق قاع في الموجة الأخيرة، بشرط أن يكون تحت الدعم
+    floor = sup[0] if sup else px
+    deep = min(lows[start:])
+    if deep >= floor - 0.25 * atr:
+        older = [l for l in lows if l < floor - 0.25 * atr]
+        deep = max(older) if older else None
+    return res, sup, deep
+
+def _chart_spread(items, gap):
+    """يباعد عناوين الجانب الأيمن رأسياً حتى لا تتراكب."""
+    items = sorted(items, key=lambda x: x[0])
+    pos = []
+    for y, _, _ in items:
+        pos.append(max(y, pos[-1] + gap) if pos else y)
+    return [(p, t, c) for p, (_, t, c) in zip(pos, items)]
+
 def _generate_ready_chart(sym):
     """يرجع (مسار الصورة، الشرح) أو (None, سبب)."""
     if not MATPLOTLIB_OK:
@@ -12636,7 +12686,7 @@ def _generate_ready_chart(sym):
     done = df[df['d'] <= done_date]
 
     fig = Figure(figsize=(10, 6), facecolor='#0b1120')
-    ax = fig.add_axes([0.04, 0.09, 0.84, 0.84], facecolor='#111827')
+    ax = fig.add_axes([0.05, 0.09, 0.76, 0.84], facecolor='#111827')
     for i, r in df.iterrows():
         col = '#22c55e' if r['close'] >= r['open'] else '#ef4444'
         live = r['d'] > done_date
@@ -12646,29 +12696,37 @@ def _generate_ready_chart(sym):
                                facecolor='none' if live else col, edgecolor=col, linewidth=1.2))
     lo_y, hi_y = float(df['low'].min()), float(df['high'].max())
 
+    labels = []
+
     def tag(y, text, col, style='-'):
         nonlocal lo_y, hi_y
         lo_y, hi_y = min(lo_y, y), max(hi_y, y)
-        ax.axhline(y, color=col, linestyle=style, linewidth=1)
-        ax.text(1.005, y, text, transform=ax.get_yaxis_transform(), color=col, fontsize=8, va='center')
+        ax.axhline(y, color=col, linestyle=style, linewidth=1, zorder=1)
+        labels.append((y, text, col))
 
     def band(low, high, text, col):
         nonlocal lo_y, hi_y
         lo_y, hi_y = min(lo_y, low), max(hi_y, high)
-        ax.axhspan(low, high, color=col, alpha=0.22)
-        ax.text(1.005, (low + high) / 2, text, transform=ax.get_yaxis_transform(),
-                color=col, fontsize=7, va='center')
+        ax.axhspan(low, high, color=col, alpha=0.22, linewidth=0, zorder=0)
+        labels.append(((low + high) / 2, f"{text}\n{low:.2f} - {high:.2f}", col))
 
     cap = [f"📈 <b>{_h(sym)}</b> | السعر الآن: <b>{px:.2f}</b>"]
     ctx = _levels_context(sym, px) or {}
-    for key, col, en, ar in (('nearest_resistance', '#ef4444', 'R', 'أقرب مقاومة'),
-                             ('nearest_support', '#22c55e', 'S', 'أقرب دعم')):
-        z = ctx.get(key)
-        if not z:
-            cap.append(f"{ar}: غير متاح")
-            continue
-        band(z['from'], z['to'], f"{en} {z['from']:.2f}-{z['to']:.2f}", col)
-        cap.append(f"{'🟥' if en == 'R' else '🟩'} {ar} (منطقة): {z['from']:.2f} - {z['to']:.2f}")
+    z = ctx.get('nearest_support')
+    res, sup, deep = _chart_zones(done.tail(CHART_BARS), px, (z['from'], z['to']) if z else None)
+    if res:
+        band(res[0], res[1], "RESISTANCE", '#ef4444')
+        cap.append(f"🟥 المقاومة (القمم): {res[0]:.2f} - {res[1]:.2f}")
+    else:
+        cap.append("🟥 لا توجد قمة أعلى من السعر ضمن الشارت")
+    if sup:
+        band(sup[0], sup[1], "SUPPORT", '#22c55e')
+        cap.append(f"🟩 الدعم: {sup[0]:.2f} - {sup[1]:.2f}")
+    else:
+        cap.append("🟩 الدعم: غير متاح")
+    if deep is not None:
+        tag(deep, f"INVALIDATION {deep:.2f}", '#e2e8f0', '--')
+        cap.append(f"⚪ خط الإبطال (القاع الأعمق): {deep:.2f}")
 
     hit = df.index[df['d'] == sig_date].tolist() if sig_date else []
     if sig_date:
@@ -12677,11 +12735,10 @@ def _generate_ready_chart(sym):
             sig_close = float(row['close'].iloc[0])
     if hit:
         i = hit[0]
-        y = float(df['low'].iloc[i])
-        ax.annotate('READY', xy=(i, y), xytext=(0, -34), textcoords='offset points', ha='center',
-                    color='#facc15', fontweight='bold',
-                    arrowprops=dict(facecolor='#facc15', edgecolor='#facc15', width=3, headwidth=10))
-        lo_y -= (hi_y - lo_y) * 0.1
+        ax.plot(i, 0.065, marker='^', markersize=9, color='#facc15',
+                transform=ax.get_xaxis_transform())
+        ax.text(i, 0.015, 'READY', transform=ax.get_xaxis_transform(), ha='center',
+                va='bottom', color='#facc15', fontsize=8, fontweight='bold')
         cap.append(f"🟡 شمعة الإشارة: {sig_date} | إغلاقها {sig_close:.2f}")
     else:
         cap.append("🟡 لا توجد شمعة إشارة موثقة ضمن الشارت")
@@ -12689,11 +12746,10 @@ def _generate_ready_chart(sym):
     st = _structure(sym, sig_date) if sig_date else None
     if st:
         ph, z = st['prev_high'], st['zone']
-        tag(ph, f"PREV HIGH {ph:.2f}", '#c084fc', '--')
+        if not (res and res[0] <= ph <= res[1]):     # داخل المقاومة = مكرر
+            tag(ph, f"PREV HIGH {ph:.2f}", '#c084fc', ':')
         cap.append(f"⛰️ القمة السابقة {ph:.2f}: {'✅ انكسرت' if st['broke_high'] else '⛔ لم تنكسر'}")
         if z:
-            band(z['low'], z['high'], "NEW SUPPORT" if st['flipped'] else "SIGNAL R ZONE",
-                 '#38bdf8' if st['flipped'] else '#f59e0b')
             state = ('✅ انكسرت وتحولت لدعم' if st['flipped'] else
                      '⚠️ كسر فاشل، لم تثبت كدعم' if st['broke_zone'] else '⛔ لم تنكسر')
             cap.append(f"🧱 منطقة مقاومة الإشارة {z['low']:.2f} - {z['high']:.2f}: {state}")
@@ -12721,8 +12777,13 @@ def _generate_ready_chart(sym):
             cap.append(f"🔵 دخولنا (بيع): {entry:.2f} | {(entry - px) / entry * 100:+.2f}%")
 
     tag(px, f"NOW {px:.2f}", '#60a5fa', '--')
-    pad = (hi_y - lo_y) * 0.05
-    ax.set_ylim(lo_y - pad, hi_y + pad)
+    span = (hi_y - lo_y) or px * 0.02
+    y_min, y_max = lo_y - span * (0.14 if hit else 0.05), hi_y + span * 0.05
+    for y, text, col in _chart_spread(labels, (y_max - y_min) * 0.065):
+        y_max = max(y_max, y)
+        ax.text(1.008, y, text, transform=ax.get_yaxis_transform(), color=col,
+                fontsize=8, va='center')
+    ax.set_ylim(y_min, y_max)
     ax.set_xlim(-1, n)
     ticks = list(range(0, n, max(1, n // 7)))
     ax.set_xticks(ticks)
