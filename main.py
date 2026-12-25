@@ -13114,7 +13114,9 @@ def ready_vault_summary(limit=30):
 M2_SHORT_ENABLED = True
 M2_SHORT_QTY = 1                  # عدد الأسهم الصحيحة لكل صفقة (الشورت لا يقبل الكسور)
 M2_SHORT_STOP_PCT = 0.03          # وقف 3% فوق سعر البيع (أمر فعلي عند Alpaca)
-M2_SHORT_ENTRY_WINDOW_MIN = 30    # نافذة دخول البيع بعد الافتتاح (تتسع لانتظار هدوء السبريد والتأكيد)
+M2_SHORT_ENTRY_WINDOW_MIN = 18    # آخر وقت لدخول البيع: قبل الدقيقة 18 من الافتتاح
+M2_SHORT_CONFIRM_SEC = 60         # لازم السعر يواصل الهبوط بين قراءتين بينهم دقيقة على الأقل
+_m2s_drop = {}                    # key -> (وقت القراءة الأولى, سعرها)
 M2_SHORT_EXIT_BEFORE_SEC = 120    # إغلاق الصفقة قبل نهاية الجلسة بدقيقتين
 M2_SHORT_MAX_OPEN = 10
 M2_SHORT_MAX_GAP_DOWN_PCT = 1.0   # فتح تحت إغلاق الإشارة بأكثر من 1% = لا بيع
@@ -13139,6 +13141,11 @@ def _m2s_has_open(sym):
 
 def _m2s_msg(text):
     print(f"   🅱️ {text}")
+
+def _m2s_spread_text(r):
+    sp, op = r.get('spread'), r.get('open_price')
+    text = f"السبريد وقت الدخول: {sp:.3f}%" if sp is not None else "السبريد وقت الدخول: غير مسجل"
+    return text + (f" | افتتاح اليوم: {op:.2f}" if op else "")
 
 def _m2s_order(order_id):
     o = trading.get_order_by_id(order_id)
@@ -13282,6 +13289,15 @@ def _m2s_manage(r, secs_to_close):
                 _m2s_msg(f"{r['sym']}: {r['reason']}")
             return
         r['entry'], r['qty'] = fp, fq
+        if not r.get('notified'):
+            r['notified'] = True
+            try:
+                send_telegram(f"🔴 <b>دخل بيع على المكشوف: {_h(r['sym'])}</b>\n"
+                              f"سعر التنفيذ: {fp:.2f} | الكمية: {fq:g}\n"
+                              f"{_m2s_spread_text(r)}\n"
+                              f"الوقف: {fp * (1 + M2_SHORT_STOP_PCT):.2f}")
+            except Exception as e:
+                print(f"   ⚠️ m2 notify {r['sym']}: {e}")
         # هل ضرب الوقف؟
         if r.get('stop_id'):
             _, sst, sq, sp = _m2s_order(r['stop_id'])
@@ -13382,7 +13398,25 @@ def _m2s_try_entry(data, key, sym, sig_close, today):
                      'reason': f'فجوة هبوط {gap:.2f}%، لا بيع'}
         _m2s_msg(f"{sym}: {data[key]['reason']}")
         return
-    ok, why = _open_confirm(sym, 'SHORT', _get_latest_price(sym), op)
+    price = _get_latest_price(sym)
+    ok, why = _open_confirm(sym, 'SHORT', price, op)
+    spread = None
+    if ok and ENTRY_SPREAD_GUARD_ENABLED:
+        spread = _check_pre_entry_spread(sym, ref_price=price)[1]
+        if spread is None or spread > ENTRY_SPREAD_MAX_PCT:
+            ok, why = False, 'السبريد لم يهدأ بعد'
+    if ok:
+        first = _m2s_drop.get(key)
+        if first is None:
+            _m2s_drop[key] = (time.time(), price)
+            ok, why = False, 'انتظار تأكيد استمرار الهبوط'
+        elif time.time() - first[0] < M2_SHORT_CONFIRM_SEC:
+            ok, why = False, 'انتظار تأكيد استمرار الهبوط'
+        elif price >= first[1]:
+            _m2s_drop[key] = (time.time(), price)
+            ok, why = False, 'الهبوط لم يستمر'
+    else:
+        _m2s_drop.pop(key, None)
     if not ok:
         data[key] = {'sym': sym, 'state': 'ERROR', 'reason': why}   # يعاد الفحص داخل النافذة
         return
@@ -13396,6 +13430,8 @@ def _m2s_try_entry(data, key, sym, sig_close, today):
         _m2s_msg(f"{sym}: لم يدخل ({st['why']})")
         return
     _m2s_enter(data, key, sym)
+    if data.get(key, {}).get('state') in ('SENDING', 'OPEN'):
+        data[key].update(spread=spread, open_price=op)
 
 def _m2s_roll(data, key, r):
     """بعد اكتمال شمعة الفجوة: إغلاقها فوق الإشارة = تصبح هي شمعة الإشارة الجديدة."""
@@ -13544,7 +13580,7 @@ def _m2s_details_report():
         else:
             state = r['state']
             if state == 'OPEN':
-                text = (f"🟠 مفتوحة | بيع {r['entry']:.2f} | وقف {r['entry'] * (1 + M2_SHORT_STOP_PCT):.2f}"
+                text = (f"🟠 مفتوحة | {_m2s_spread_text(r)} | بيع {r['entry']:.2f} | وقف {r['entry'] * (1 + M2_SHORT_STOP_PCT):.2f}"
                         if r.get('entry') else "🟠 أُرسل الأمر ولم يتأكد التنفيذ")
             elif state == 'CLOSED':
                 text = f"✅ مغلقة ({r.get('reason')}) | بيع {r['entry']:.2f}"
