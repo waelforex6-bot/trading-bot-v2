@@ -1977,6 +1977,7 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
     ])
     rows.append([{"text": "📊 عداد الشموع", "callback_data": "rvault:stats"}])
     rows.append([{"text": "📋 تفاصيل صفقات البيع", "callback_data": "rvault:m2"}])
+    rows.append([{"text": f"🎛️ التحكم: {_CTL_NAMES[_ctl_get()]}", "callback_data": "ctl:menu"}])
     rows.append([
         {"text": "🏦 كشف Alpaca الرسمي (5)", "callback_data": "alpaca_stmt"},
     ])
@@ -2490,6 +2491,10 @@ def start_telegram_listener():
 
                         if data.startswith(("chart:", "chartr:", "charts:")):
                             _chart_handle_callback(cq, data)
+                            continue
+
+                        if data.startswith("ctl:"):
+                            _ctl_handle_callback(cq, data)
                             continue
 
                         if data.startswith("rvault:"):
@@ -6077,6 +6082,9 @@ LEVELS_WEEKLY_PIVOT_N     = 2
 LEVELS_MONTHLY_PIVOT_N    = 2
 LEVELS_DAILY_LOOKBACK     = 252    # القمم/القيعان اليومية من آخر سنة تداول فقط
 LEVELS_ZONE_TOL_PCT       = 0.5    # قمتين/قاعين بينهم أقل من 0.5% = منطقة واحدة
+LEVELS_ZONE_MIN_ATR       = 0.25   # أقل سُمك للمنطقة
+LEVELS_ZONE_MAX_ATR       = 1.0    # أقصى سُمك لمنطقة من قمة/قاع واحد
+LEVELS_ZONE_MERGE_ATR     = 1.5    # أقصى عرض بعد الدمج
 LEVELS_ZONE_PAD_PCT       = 0.3    # هامش صغير حول المنطقة لاعتبار السعر "داخلها"
 LEVELS_STRONG_TOUCHES     = 3      # منطقة يومية لمسها 3 مرات أو أكثر = قوية
 LEVELS_UNDER_STRONG_PCT   = 1.0    # سقف قوي أقرب من 1% = "تحت سقف قوي مباشرة"
@@ -6091,56 +6099,187 @@ _levels_cache = {}
 _LV_TF_NAME = {1: 'daily_minor', 2: 'weekly', 3: 'monthly'}
 
 
-def _lv_pivots(highs, lows, n):
-    """قمم وقيعان: الشمعة أعلى/أدنى من n شموع على كل جانب."""
+def _lv_pivots(opens, highs, lows, closes, n):
+    """قمم وقيعان كمنطقة (أسفل, أعلى, نوع): من طرف الذيل حتى حافة جسم الشمعة."""
     out = []
-    L = len(highs)
-    for i in range(n, L - n):
+    for i in range(n, len(highs) - n):
         h, l = highs[i], lows[i]
         if (all(h > highs[i - j] for j in range(1, n + 1))
                 and all(h > highs[i + j] for j in range(1, n + 1))):
-            out.append(float(h))
+            out.append((float(max(opens[i], closes[i])), float(h), 'H'))
         if (all(l < lows[i - j] for j in range(1, n + 1))
                 and all(l < lows[i + j] for j in range(1, n + 1))):
-            out.append(float(l))
+            out.append((float(l), float(min(opens[i], closes[i])), 'L'))
     return out
 
 
+def _lv_atr(df, period=14):
+    h, l, pc = df['high'], df['low'], df['close'].shift(1)
+    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    return float(tr.tail(period).mean())
+
+
+def _lv_clamp(lo, hi, kind, atr):
+    """سُمك المنطقة بين حد أدنى وأقصى من ATR، مع تثبيت طرف الذيل."""
+    w = min(max(hi - lo, LEVELS_ZONE_MIN_ATR * atr), LEVELS_ZONE_MAX_ATR * atr)
+    return (hi - w, hi) if kind == 'H' else (lo, lo + w)
+
+
 def _lv_resample(df, freq, is_crypto):
-    """تجميع اليومي إلى أسبوعي (W-FRI) أو شهري (M) → (highs, lows)."""
+    """تجميع اليومي إلى أسبوعي (W-FRI) أو شهري (M) → (opens, highs, lows, closes)."""
     ts = pd.to_datetime(df['timestamp'])
     ts = ts.dt.tz_convert('UTC' if is_crypto else 'America/New_York').dt.tz_localize(None)
-    tmp = pd.DataFrame({'high': df['high'].values, 'low': df['low'].values},
+    tmp = pd.DataFrame({k: df[k].values for k in ('open', 'high', 'low', 'close')},
                        index=pd.DatetimeIndex(ts))
-    g = tmp.groupby(tmp.index.to_period(freq)).agg({'high': 'max', 'low': 'min'})
-    return g['high'].tolist(), g['low'].tolist()
+    g = tmp.groupby(tmp.index.to_period(freq)).agg(
+        {'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last'})
+    return [g[k].tolist() for k in ('open', 'high', 'low', 'close')]
 
 
-def _lv_build_zones(levels):
-    """levels = [(price, tf_rank, is_daily)] → مناطق: قمتين/قاعين متقاربين يندمجوا في منطقة واحدة."""
-    levels = sorted(levels, key=lambda x: x[0])
-    groups, cur = [], []
-    for lv in levels:
-        if cur and lv[0] <= cur[0][0] * (1.0 + LEVELS_ZONE_TOL_PCT / 100.0):
-            cur.append(lv)
+def _lv_build_zones(levels, atr):
+    """levels = [(low, high, tf_rank, is_daily)] → دمج المتداخل/المتقارب دون تجاوز أقصى عرض."""
+    groups = []
+    for lv in sorted(levels, key=lambda x: x[0]):
+        g = groups[-1] if groups else None
+        if (g and lv[0] <= g['high'] * (1.0 + LEVELS_ZONE_TOL_PCT / 100.0)
+                and max(g['high'], lv[1]) - g['low'] <= LEVELS_ZONE_MERGE_ATR * atr):
+            g['high'] = max(g['high'], lv[1])
+            g['items'].append(lv)
         else:
-            if cur:
-                groups.append(cur)
-            cur = [lv]
-    if cur:
-        groups.append(cur)
+            groups.append({'low': lv[0], 'high': lv[1], 'items': [lv]})
     zones = []
     for g in groups:
-        prices = [x[0] for x in g]
-        rank = max(x[1] for x in g)
-        # اللمسات = عدد القمم/القيعان اليومية المنفصلة (الأسبوعي/الشهري غالباً نفس الشمعة اليومية فلا يُعدّ مرتين)
-        touches = max(1, sum(1 for x in g if x[2]))
-        zones.append({
-            'low': min(prices), 'high': max(prices),
-            'rank': rank, 'touches': touches,
-            'strong': bool(rank >= 2 or touches >= LEVELS_STRONG_TOUCHES),
-        })
+        rank = max(x[2] for x in g['items'])
+        touches = max(1, sum(1 for x in g['items'] if x[3]))
+        zones.append({'low': g['low'], 'high': g['high'], 'rank': rank, 'touches': touches,
+                      'strong': bool(rank >= 2 or touches >= LEVELS_STRONG_TOUCHES)})
     return zones
+
+
+def _lv_zones_from_df(df, is_crypto):
+    atr = _lv_atr(df)
+    if not atr > 0:
+        return []
+    cols = ('open', 'high', 'low', 'close')
+    frames = [(1, True, LEVELS_DAILY_PIVOT_N, [df[k].tolist()[-LEVELS_DAILY_LOOKBACK:] for k in cols])]
+    for rank, freq, n in ((2, 'W-FRI', LEVELS_WEEKLY_PIVOT_N), (3, 'M', LEVELS_MONTHLY_PIVOT_N)):
+        try:
+            frames.append((rank, False, n, _lv_resample(df, freq, is_crypto)))
+        except Exception as e:
+            print(f"   ⚠️ zones {freq}: {e}")
+    levels = []
+    for rank, daily, n, (o, h, l, c) in frames:
+        for lo, hi, kind in _lv_pivots(o, h, l, c, n):
+            levels.append(_lv_clamp(lo, hi, kind, atr) + (rank, daily))
+    return _lv_build_zones(levels, atr)
+
+
+# ─────────── هيكل السعر: القمة السابقة + كسر منطقة المقاومة ───────────
+_structure_cache = {}
+
+def _structure_eval(df, sig_date, is_crypto):
+    """df: شموع مكتملة فقط وبها العمود d. المنطقة والقمة تُحسبان مما قبل شمعة الإشارة فقط."""
+    before = df[df['d'] < sig_date].reset_index(drop=True)
+    since = df[df['d'] >= sig_date].reset_index(drop=True)
+    if len(before) < 60 or since.empty or since['d'].iloc[0] != sig_date:
+        return None
+    n = LEVELS_DAILY_PIVOT_N
+    h = before['high'].tolist()
+    peaks = [i for i in range(n, len(h) - n)
+             if all(h[i] > h[i - j] and h[i] > h[i + j] for j in range(1, n + 1))]
+    if not peaks:
+        return None
+    prev_high = float(h[peaks[-1]])
+    ref = float(before['close'].iloc[-1])
+    above = sorted((z for z in _lv_zones_from_df(before, is_crypto) if z['high'] >= ref),
+                   key=lambda z: z['high'])
+    zone = above[0] if above else None
+    closes = since['close'].tolist()
+    last = float(closes[-1])
+    broke_high = last > prev_high
+    broke_at, held = None, False
+    if zone:
+        broke_at = next((i for i, c in enumerate(closes) if c > zone['high']), None)
+        if broke_at is not None:
+            held = last > zone['high'] and all(c >= zone['low'] for c in closes[broke_at:])
+    if zone is None:
+        decision, why = 'WAIT', 'لا توجد منطقة مقاومة واضحة'
+    elif held and broke_high:
+        decision, why = 'BUY', 'كسر المنطقة وتحولت لدعم + كسر القمة السابقة'
+    elif broke_at is None and not broke_high:
+        decision, why = 'SHORT', 'تحت القمة السابقة ولم يكسر منطقة المقاومة'
+    elif held:
+        decision, why = 'WAIT', 'كسر المنطقة لكن لم يكسر القمة السابقة'
+    elif broke_at is not None:
+        decision, why = 'WAIT', 'كسر فاشل: رجع داخل المنطقة أو تحتها'
+    else:
+        decision, why = 'WAIT', 'كسر القمة لكن لم يغلق فوق منطقة المقاومة'
+    return {'zone': zone, 'prev_high': prev_high, 'broke_high': broke_high,
+            'broke_zone': broke_at is not None, 'flipped': held,
+            'broke_date': since['d'].iloc[broke_at] if broke_at is not None else None,
+            'last_close': last, 'last_date': since['d'].iloc[-1],
+            'decision': decision, 'why': why}
+
+
+def _structure(sym, sig_date, need_date=None):
+    """None = بيانات غير متاحة أو ناقصة (لا دخول)."""
+    try:
+        crypto = _is_crypto(sym)
+        c = _structure_cache.get(sym)
+        if c and time.time() - c[0] < 120:
+            df = c[1]
+        else:
+            df = _fetch_yfinance_bars(sym, n_bars=LEVELS_FETCH_BARS)
+            if df is None or df.empty:
+                return None
+            df = df.sort_values('timestamp').reset_index(drop=True)
+            df['d'] = [_rv_bar_date(x, crypto) for x in df['timestamp']]
+            _structure_cache[sym] = (time.time(), df)
+        done = last_completed_crypto_date() if crypto else last_completed_trading_date()
+        df = df[df['d'] <= done]
+        if df.empty or (need_date and df['d'].iloc[-1] < need_date):
+            return None
+        return _structure_eval(df, sig_date, crypto)
+    except Exception as e:
+        print(f"   ⚠️ structure {sym}: {e}")
+        return None
+
+
+# ─────────── زر التحكم بالدخول ───────────
+_CTL_KV = 'entry_control_mode'
+_CTL_NAMES = {'ALL': 'الاعتيادي (شراء وبيع)', 'NO_BUY': 'الشراء متوقف',
+              'NO_SHORT': 'البيع متوقف', 'NONE': 'الاثنين متوقفين'}
+_ctl_mode = None
+
+def _ctl_get():
+    global _ctl_mode
+    if _ctl_mode is None:
+        v = _kv_get(_CTL_KV)
+        if v not in _CTL_NAMES:
+            return 'ALL'
+        _ctl_mode = v
+    return _ctl_mode
+
+def _ctl_keyboard():
+    cur = _ctl_get()
+    opts = (('NO_BUY', '⛔ إيقاف الشراء'), ('NO_SHORT', '⛔ إيقاف البيع'),
+            ('NONE', '🛑 إيقاف الاثنين'), ('ALL', '✅ الاعتيادي'))
+    return {"inline_keyboard": [[{"text": ("● " if k == cur else "") + t,
+                                  "callback_data": f"ctl:{k}"}] for k, t in opts]}
+
+def _ctl_handle_callback(cq, data):
+    global _ctl_mode
+    mode = data.split(":", 1)[1]
+    if not _is_tg_admin(cq):
+        _tg_answer_callback(cq.get("id"), "التحكم للمشرف فقط", show_alert=True)
+        return
+    if mode in _CTL_NAMES:
+        _ctl_mode = mode
+        _kv_set(_CTL_KV, mode)
+    _tg_answer_callback(cq.get("id"), _CTL_NAMES[_ctl_get()])
+    send_telegram(f"🎛️ <b>التحكم بالدخول:</b> {_CTL_NAMES[_ctl_get()]}\n"
+                  "الإيقاف يمنع الصفقات الجديدة فقط، والمفتوحة تستمر إدارتها.",
+                  reply_markup=_ctl_keyboard())
 
 
 def _lv_zone_out(z, dist):
@@ -6168,25 +6307,9 @@ def _levels_load(sym):
     dl = pd.to_numeric(df['low'], errors='coerce').tolist()
     closes = pd.to_numeric(df['close'], errors='coerce').tolist()
 
-    levels = []
-    lo = max(0, len(dh) - LEVELS_DAILY_LOOKBACK)
-    for p in _lv_pivots(dh[lo:], dl[lo:], LEVELS_DAILY_PIVOT_N):
-        levels.append((p, 1, True))
-    try:
-        wh, wl = _lv_resample(df, 'W-FRI', is_crypto)
-        for p in _lv_pivots(wh, wl, LEVELS_WEEKLY_PIVOT_N):
-            levels.append((p, 2, False))
-    except Exception:
-        pass
-    try:
-        mh, ml = _lv_resample(df, 'M', is_crypto)
-        for p in _lv_pivots(mh, ml, LEVELS_MONTHLY_PIVOT_N):
-            levels.append((p, 3, False))
-    except Exception:
-        pass
-    if not levels:
+    zones = _lv_zones_from_df(df, is_crypto)
+    if not zones:
         return None
-    zones = _lv_build_zones(levels)
     _levels_cache[sym] = {'ts': now, 'zones': zones, 'closes': closes[-30:]}
     return zones, closes[-30:]
 
@@ -10261,6 +10384,9 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
             if _min_utc > int(round(ENTRY_CRYPTO_CUTOFF_HOURS * 60)):
                 return (False, f"missed_crypto_cutoff({_min_utc}m)", None)
 
+    if _ctl_get() in ('NO_BUY', 'NONE'):
+        return (False, "الشراء متوقف من زر التحكم", None)
+
     ok_comp, comp_reason = _compliance_buy_check(ticker, notional, in_rth)
     if not ok_comp:
         return (False, comp_reason, None)
@@ -12111,6 +12237,12 @@ def _rv_m2_process(key, now_et):
         if _why:
             _rv_m2_finish(key, 'SKIPPED', _why); return
 
+    st = _structure(sym, sig_date, need_date=_parse_date(r.get('next_bar_date')))
+    if st is None:
+        return   # بيانات ناقصة: لا شراء، وتعاد المحاولة
+    if st['decision'] != 'BUY':
+        _rv_m2_finish(key, 'SKIPPED', st['why']); return
+
     price = _get_latest_price(sym)
     if price is None or price <= 0:
         return
@@ -12195,7 +12327,7 @@ def _rv_m2_tick():
     now_et = datetime.now(ET)
     with _ready_vault_lock:
         keys = [k for k, r in _ready_vault['records'].items() if r.get('m2_state') == 'PENDING']
-    for k in keys:
+    for k in sorted(keys, key=_buy_priority, reverse=True):
         try:
             _rv_m2_process(k, now_et)
         except Exception as e:
@@ -12303,7 +12435,7 @@ def _rv_count_label():
         return 0
 
 def _rv_build_page(page=0):
-    recs = _rv_sorted_records()
+    recs = sorted(_rv_sorted_records(), key=_record_score, reverse=True)
     total = len(recs)
     pages = max(1, (total + READY_VAULT_PAGE_SIZE - 1) // READY_VAULT_PAGE_SIZE)
     page = max(0, min(int(page or 0), pages - 1))
@@ -12356,21 +12488,79 @@ def _rv_edit_text(message_id, text, kb):
         print(f"   ⚠️ rv edit: {e}")
         return False
 
+# ─────────── الترتيب بعدد الشروط المستوفاة ───────────
+def _score(st, side):
+    """(مستوفي بالكامل، نسبة الشروط، قوة المنطقة، اللمسات): الأكبر أولاً."""
+    if not st or not st['zone']:
+        return (0, 0.0, 0, 0)
+    conds = ((st['broke_zone'], st['flipped'], st['broke_high']) if side == 'BUY'
+             else (not st['broke_zone'], not st['broke_high']))
+    return (int(st['decision'] == side), sum(map(bool, conds)) / len(conds),
+            int(st['zone']['strong']), int(st['zone']['touches']))
+
+def _score_label(st, side):
+    total = 3 if side == 'BUY' else 2
+    return f"{round(_score(st, side)[1] * total)}/{total}"
+
+def _record_score(r):
+    """للخزنة: الإشارات النشطة فقط تُقيَّم، والمنتهية/المنفذة تنزل آخر القائمة."""
+    sig = _parse_date(r.get('signal_bar_date'))
+    if sig is None or r.get('entry_method') or r.get('m2_state') in ('SKIPPED', 'MISSED'):
+        return (0, 0.0, 0, 0)
+    short_due = (not _is_crypto(r['sym'])
+                 and _rv_next_trading_day(sig) > last_completed_trading_date())
+    buy_due = r.get('status') == 'WATCHING' or r.get('m2_state') == 'PENDING'
+    if not (short_due or buy_due):
+        return (0, 0.0, 0, 0)
+    st = _structure(r['sym'], sig)
+    return max([_score(st, side) for side, due in (('BUY', buy_due), ('SHORT', short_due)) if due])
+
+def _buy_priority(key):
+    with _ready_vault_lock:
+        r = dict(_ready_vault['records'].get(key) or {})
+    if not r:
+        return (0, 0.0, 0, 0)
+    return _score(_structure(r['sym'], _parse_date(r.get('signal_bar_date'))), 'BUY')
+
 def _m2s_order_text():
-    """ترتيب دخول البيع في الافتتاح القادم (نفس الترتيب المستخدم في التنفيذ)."""
+    """الصفقات القادمة: الشراء المجدول وترتيب البيع، مع حكم المنطقة والقمة لكل سهم."""
+    mode = _ctl_get()
+    out = [f"📌 <b>الداخلين قريباً</b> | التحكم: {_CTL_NAMES[mode]}", "", "🟢 <b>الشراء المجدول</b>"]
+    pend = [r for r in _rv_sorted_records() if r.get('m2_state') == 'PENDING']
+    pend.sort(key=lambda r: _score(_structure(r['sym'], _parse_date(r.get('signal_bar_date'))), 'BUY'),
+              reverse=True)
+    for i, r in enumerate(pend, 1):
+        st = _structure(r['sym'], _parse_date(r.get('signal_bar_date')),
+                        need_date=_parse_date(r.get('next_bar_date')))
+        if mode in ('NO_BUY', 'NONE'):
+            v = "⛔ الشراء متوقف"
+        elif st is None:
+            v = "❔ البيانات غير مكتملة"
+        elif st['decision'] == 'BUY':
+            v = "✅ مستوفي شرط المنطقة والقمة"
+        else:
+            v = f"❌ لن يدخل: {st['why']}"
+        out.append(f"{i}. <b>{_h(r['sym'])}</b> | شروط {_score_label(st, 'BUY')} | {r.get('m2_day')} | {v}")
+    if not pend:
+        out.append("لا يوجد.")
     day = _rv_next_trading_day(last_completed_trading_date())
     with _m2s_lock:
         data = _m2s_load()
-    cands = _m2s_candidates(data, day)
-    if not cands:
-        return f"🅱️ <b>ترتيب البيع ({day})</b>\nلا توجد إشارات في الانتظار."
-    out = [f"🅱️ <b>ترتيب البيع ({day})</b>"]
-    for i, (key, sym, sig_close) in enumerate(cands, 1):
-        dist, neg_body = _m2s_rank_key(sym, key.split('|', 1)[1], sig_close)
-        d_txt = f"{dist:.1f}%" if dist < 999 else "غير متاح"
-        b_txt = f"{-neg_body:.1f}%" if neg_body else "غير متاح"
-        out.append(f"{i}. <b>{_h(sym)}</b> | مقاومة {d_txt} | شمعة {b_txt}")
-    out.append("⚠️ فجوة هبوط أكبر من 1% = لا بيع.")
+    out += ["", f"🔴 <b>ترتيب البيع ({day})</b>"]
+    ok, no = [], []
+    for key, sym, sig_close in _m2s_candidates(data, day):
+        sig = _parse_date(key.split('|', 1)[1])
+        st = _structure(sym, sig, need_date=sig)
+        if mode in ('NO_SHORT', 'NONE'):
+            no.append((_score(st, 'SHORT'), f"<b>{_h(sym)}</b> | ⛔ البيع متوقف"))
+        elif st and st['decision'] == 'SHORT':
+            ok.append(f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')} ✅")
+        else:
+            no.append((_score(st, 'SHORT'),
+                       f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')} ❌ {st['why'] if st else 'البيانات غير مكتملة'}"))
+    out += [f"{i}. {x}" for i, x in enumerate(ok, 1)] or ["لا يوجد مرشح مستوفي."]
+    out += [f"• {x}" for _, x in sorted(no, key=lambda n: n[0], reverse=True)]
+    out.append("⚠️ الدخول الفعلي يتوقف أيضاً على فحوص البوت وقت الافتتاح (الفجوة، السبريد، الحدود).")
     return "\n".join(out)
 
 # ═══════════════ شارت READY الحي: شموع حقيقية + دعم/مقاومة + سهم الإشارة (عرض فقط، لا يرسل أوامر) ═══════════════
@@ -12459,6 +12649,13 @@ def _generate_ready_chart(sym):
         ax.axhline(y, color=col, linestyle=style, linewidth=1)
         ax.text(1.005, y, text, transform=ax.get_yaxis_transform(), color=col, fontsize=8, va='center')
 
+    def band(low, high, text, col):
+        nonlocal lo_y, hi_y
+        lo_y, hi_y = min(lo_y, low), max(hi_y, high)
+        ax.axhspan(low, high, color=col, alpha=0.22)
+        ax.text(1.005, (low + high) / 2, text, transform=ax.get_yaxis_transform(),
+                color=col, fontsize=7, va='center')
+
     cap = [f"📈 <b>{_h(sym)}</b> | السعر الآن: <b>{px:.2f}</b>"]
     ctx = _levels_context(sym, px) or {}
     for key, col, en, ar in (('nearest_resistance', '#ef4444', 'R', 'أقرب مقاومة'),
@@ -12467,10 +12664,8 @@ def _generate_ready_chart(sym):
         if not z:
             cap.append(f"{ar}: غير متاح")
             continue
-        ax.axhspan(z['from'], z['to'], color=col, alpha=0.18)
-        level = z['from'] if en == 'R' else z['to']
-        tag(level, f"{en} {level:.2f}", col)
-        cap.append(f"{'🟥' if en == 'R' else '🟩'} {ar}: {z['from']:.2f} - {z['to']:.2f}")
+        band(z['from'], z['to'], f"{en} {z['from']:.2f}-{z['to']:.2f}", col)
+        cap.append(f"{'🟥' if en == 'R' else '🟩'} {ar} (منطقة): {z['from']:.2f} - {z['to']:.2f}")
 
     hit = df.index[df['d'] == sig_date].tolist() if sig_date else []
     if sig_date:
@@ -12488,24 +12683,21 @@ def _generate_ready_chart(sym):
     else:
         cap.append("🟡 لا توجد شمعة إشارة موثقة ضمن الشارت")
 
-    # كسر المقاومة التي كانت فوق الإشارة: مؤكد بإغلاق شمعة مكتملة فقط
-    loaded = _levels_load(sym)
-    if hit and loaded:
-        above = sorted((z for z in loaded[0] if z['high'] >= sig_close), key=lambda z: z['high'])
-        if above:
-            top = float(above[0]['high'])
-            after = done[(done['d'] > sig_date) & (done['close'] > top)]
-            if not after.empty:
-                b = after.index[0]
-                tag(top, f"BROKEN {top:.2f}", '#38bdf8', '--')
-                ax.plot(b, df['high'].iloc[b] * 1.006, marker='*', color='#38bdf8', markersize=13)
-                held = "والسعر ما زال فوقها" if px > top else "لكن السعر رجع تحتها"
-                cap.append(f"✅ كسر المقاومة {top:.2f} بإغلاق {df['d'].iloc[b]} {held}")
-            elif px > top:
-                tag(top, f"TESTING {top:.2f}", '#f59e0b', '--')
-                cap.append(f"⏳ السعر فوق {top:.2f} لكن لا يوجد إغلاق مؤكد بعد")
-            else:
-                cap.append(f"⛔ لم يكسر مقاومة الإشارة {top:.2f}")
+    st = _structure(sym, sig_date) if sig_date else None
+    if st:
+        ph, z = st['prev_high'], st['zone']
+        tag(ph, f"PREV HIGH {ph:.2f}", '#c084fc', '--')
+        cap.append(f"⛰️ القمة السابقة {ph:.2f}: {'✅ انكسرت' if st['broke_high'] else '⛔ لم تنكسر'}")
+        if z:
+            band(z['low'], z['high'], "NEW SUPPORT" if st['flipped'] else "SIGNAL R ZONE",
+                 '#38bdf8' if st['flipped'] else '#f59e0b')
+            state = ('✅ انكسرت وتحولت لدعم' if st['flipped'] else
+                     '⚠️ كسر فاشل، لم تثبت كدعم' if st['broke_zone'] else '⛔ لم تنكسر')
+            cap.append(f"🧱 منطقة مقاومة الإشارة {z['low']:.2f} - {z['high']:.2f}: {state}")
+        verdict = {'BUY': '🟢 حالة شراء', 'SHORT': '🔴 حالة بيع على المكشوف', 'WAIT': '🟡 انتظار'}
+        cap.append(f"<b>{verdict[st['decision']]}</b>: {st['why']} (إغلاق {st['last_date']})")
+    elif sig_date:
+        cap.append("❔ تعذّر تحديد المنطقة والقمة")
 
     with _trades_lock:
         t = dict(open_trades.get(sym) or {})
@@ -12875,6 +13067,8 @@ def _m2s_enter(data, key, sym):
     def skip(why):
         data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': why}
         _m2s_msg(f"{sym}: لم يدخل ({why})")
+    if _ctl_get() in ('NO_SHORT', 'NONE'):
+        return skip("البيع متوقف من زر التحكم")
     acct = trading.get_account()
     if not acct.shorting_enabled or float(acct.equity or 0) < 2000:
         return skip("الحساب لا يسمح بالشورت أو رأس المال أقل من 2000 دولار")
@@ -13072,6 +13266,15 @@ def _m2s_try_entry(data, key, sym, sig_close, today):
                      'reason': f'فجوة هبوط {gap:.2f}%، لا بيع'}
         _m2s_msg(f"{sym}: {data[key]['reason']}")
         return
+    sig_date = _parse_date(key.split('|', 1)[1])
+    st = _structure(sym, sig_date, need_date=sig_date)
+    if st is None:
+        data[key] = {'sym': sym, 'state': 'ERROR', 'reason': 'تعذّر تحديد المنطقة والقمة'}
+        return
+    if st['decision'] != 'SHORT':
+        data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': st['why']}
+        _m2s_msg(f"{sym}: لم يدخل ({st['why']})")
+        return
     _m2s_enter(data, key, sym)
 
 def _m2s_roll(data, key, r):
@@ -13133,6 +13336,9 @@ def _m2s_candidates(data, today):
             continue
         cands.setdefault(key, (sym, float(rec['signal_close'])))
     order = sorted(cands, key=lambda k: _m2s_rank_key(cands[k][0], k.split('|', 1)[1], cands[k][1]))
+    # الأكثر استيفاءً أولاً، وعند التساوي يبقى ترتيب الشمعة والمقاومة (الفرز مستقر)
+    order.sort(key=lambda k: _score(_structure(cands[k][0], _parse_date(k.split('|', 1)[1])), 'SHORT'),
+               reverse=True)
     return [(k, cands[k][0], cands[k][1]) for k in order]
 
 def _m2s_tick():
