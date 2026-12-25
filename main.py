@@ -12246,6 +12246,9 @@ def _rv_m2_process(key, now_et):
     price = _get_latest_price(sym)
     if price is None or price <= 0:
         return
+    ok, _why = _open_confirm(sym, 'BUY', price, _m2s_today_open(sym, today))
+    if not ok:
+        return   # يبقى PENDING ويعاد الفحص حتى آخر موعد للدخول
     atr = float(r.get('signal_atr') or 0)
     if atr <= 0:
         atr = float(((watchlist.get(sym) or {}).get('atr')) or 0)
@@ -13023,10 +13026,15 @@ def ready_vault_summary(limit=30):
 M2_SHORT_ENABLED = True
 M2_SHORT_QTY = 1                  # عدد الأسهم الصحيحة لكل صفقة (الشورت لا يقبل الكسور)
 M2_SHORT_STOP_PCT = 0.03          # وقف 3% فوق سعر البيع (أمر فعلي عند Alpaca)
-M2_SHORT_ENTRY_WINDOW_MIN = 3     # الدخول خلال أول 3 دقائق من الافتتاح، بعدها لا دخول
+M2_SHORT_ENTRY_WINDOW_MIN = 30    # نافذة دخول البيع بعد الافتتاح (تتسع لانتظار هدوء السبريد والتأكيد)
 M2_SHORT_EXIT_BEFORE_SEC = 120    # إغلاق الصفقة قبل نهاية الجلسة بدقيقتين
 M2_SHORT_MAX_OPEN = 10
 M2_SHORT_MAX_GAP_DOWN_PCT = 1.0   # فتح تحت إغلاق الإشارة بأكثر من 1% = لا بيع
+
+# ─── تأكيد الاتجاه من افتتاح شمعة اليوم قبل أي دخول (شراء أو بيع) ───
+OPEN_CONFIRM_ENABLED   = True
+OPEN_CONFIRM_MIN_MIN   = 5      # لا قرار قبل مرور 5 دقائق من الافتتاح
+OPEN_CONFIRM_SPREAD_MIN = 15    # خلال أول 15 دقيقة لا دخول إلا لو السبريد هدي
 _M2S_KV = 'm2_short_trades'
 _m2s_lock = threading.RLock()
 
@@ -13254,6 +13262,26 @@ def _m2s_today_open(sym, today):
         print(f"   ⚠️ m2 open {sym}: {e}")
     return None
 
+def _open_confirm(sym, side, price, op):
+    """side: 'BUY' أو 'SHORT'. يرجع (مؤكد؟، السبب). عدم التأكيد = انتظار وليس إلغاء."""
+    if not OPEN_CONFIRM_ENABLED:
+        return True, "disabled"
+    now_et = datetime.now(ET)
+    mins = now_et.hour * 60 + now_et.minute - (9 * 60 + 30)
+    if mins < OPEN_CONFIRM_MIN_MIN:
+        return False, "انتظار أول دقائق الافتتاح"
+    if not price or price <= 0 or not op:
+        return False, "السعر أو الافتتاح غير متاح"
+    gate, spread, why = _check_pre_entry_spread(sym, ref_price=price)
+    calm_needed = ENTRY_SPREAD_GUARD_ENABLED and mins < OPEN_CONFIRM_SPREAD_MIN
+    if gate == 'WAIT' or (calm_needed and (spread is None or spread > ENTRY_SPREAD_MAX_PCT)):
+        return False, "السبريد لم يهدأ بعد"
+    if side == 'SHORT' and price >= op:
+        return False, f"شمعة اليوم ليست هابطة (السعر {price:.2f} / الافتتاح {op:.2f})"
+    if side == 'BUY' and price <= op:
+        return False, f"شمعة اليوم ليست صاعدة (السعر {price:.2f} / الافتتاح {op:.2f})"
+    return True, "مؤكد"
+
 def _m2s_try_entry(data, key, sym, sig_close, today):
     """القرار من الافتتاح: فجوة هبوط أكبر من الحد = لا بيع، غير ذلك بيع فوراً."""
     op = _m2s_today_open(sym, today)
@@ -13265,6 +13293,10 @@ def _m2s_try_entry(data, key, sym, sig_close, today):
         data[key] = {'sym': sym, 'state': 'GAP_WAIT', 'sig_close': sig_close, 'day': today.isoformat(),
                      'reason': f'فجوة هبوط {gap:.2f}%، لا بيع'}
         _m2s_msg(f"{sym}: {data[key]['reason']}")
+        return
+    ok, why = _open_confirm(sym, 'SHORT', _get_latest_price(sym), op)
+    if not ok:
+        data[key] = {'sym': sym, 'state': 'ERROR', 'reason': why}   # يعاد الفحص داخل النافذة
         return
     sig_date = _parse_date(key.split('|', 1)[1])
     st = _structure(sym, sig_date, need_date=sig_date)
