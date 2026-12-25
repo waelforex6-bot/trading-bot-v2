@@ -6214,7 +6214,20 @@ def _structure_eval(df, sig_date, is_crypto):
         decision, why = 'WAIT', 'كسر فاشل: رجع داخل المنطقة أو تحتها'
     else:
         decision, why = 'WAIT', 'كسر القمة لكن لم يغلق فوق منطقة المقاومة'
-    return {'zone': zone, 'prev_high': prev_high, 'broke_high': broke_high,
+    # ذيول الرفض وطول الجسم (نسبة % من سعر الافتتاح) - للترتيب فقط، لا تغيّر قرار الدخول
+    sig, cur = since.iloc[0], since.iloc[-1]
+    so, sh, sc = float(sig['open']), float(sig['high']), float(sig['close'])
+    co, cl, cc = float(cur['open']), float(cur['low']), float(cur['close'])
+    body = abs(sc - so) / so * 100.0 if so > 0 else 0.0
+    upper_wick, lower_wick = 0.0, 0.0
+    # بيع: ذيل علوي لمس المقاومة والإغلاق لم يخترقها
+    if zone and so > 0 and sh >= zone['low'] and sc <= zone['high']:
+        upper_wick = max(0.0, sh - max(so, sc)) / so * 100.0
+    # شراء: ذيل سفلي لمس المقاومة المكسورة (الدعم الجديد) والإغلاق فوقها
+    if zone and held and co > 0 and cl <= zone['high'] and cc > zone['high']:
+        lower_wick = max(0.0, min(co, cc) - cl) / co * 100.0
+    return {'body_pct': body, 'upper_wick_pct': upper_wick, 'lower_wick_pct': lower_wick,
+            'zone': zone, 'prev_high': prev_high, 'broke_high': broke_high,
             'broke_zone': broke_at is not None, 'flipped': held,
             'broke_date': since['d'].iloc[broke_at] if broke_at is not None else None,
             'last_close': last, 'last_date': since['d'].iloc[-1],
@@ -12501,6 +12514,20 @@ def _score(st, side):
     return (int(st['decision'] == side), sum(map(bool, conds)) / len(conds),
             int(st['zone']['strong']), int(st['zone']['touches']))
 
+def _rank_full(st, side):
+    """الترتيب: الشروط وقوة المنطقة أولاً، ثم أطول ذيل رفض، ثم أطول جسم شمعة."""
+    base = _score(st, side)
+    if not st or not st['zone']:
+        return base + (0.0, 0.0)
+    wick = st['upper_wick_pct'] if side == 'SHORT' else st['lower_wick_pct']
+    return base + (round(wick, 1), round(st['body_pct'], 2))
+
+def _wick_text(st, side):
+    if not st:
+        return ""
+    wick = st['upper_wick_pct'] if side == 'SHORT' else st['lower_wick_pct']
+    return f" | ذيل رفض {wick:.1f}% | جسم {st['body_pct']:.1f}%"
+
 def _score_label(st, side):
     total = 3 if side == 'BUY' else 2
     return f"{round(_score(st, side)[1] * total)}/{total}"
@@ -12516,21 +12543,21 @@ def _record_score(r):
     if not (short_due or buy_due):
         return (0, 0.0, 0, 0)
     st = _structure(r['sym'], sig)
-    return max([_score(st, side) for side, due in (('BUY', buy_due), ('SHORT', short_due)) if due])
+    return max([_rank_full(st, side) for side, due in (('BUY', buy_due), ('SHORT', short_due)) if due])
 
 def _buy_priority(key):
     with _ready_vault_lock:
         r = dict(_ready_vault['records'].get(key) or {})
     if not r:
         return (0, 0.0, 0, 0)
-    return _score(_structure(r['sym'], _parse_date(r.get('signal_bar_date'))), 'BUY')
+    return _rank_full(_structure(r['sym'], _parse_date(r.get('signal_bar_date'))), 'BUY')
 
 def _m2s_order_text():
     """الصفقات القادمة: الشراء المجدول وترتيب البيع، مع حكم المنطقة والقمة لكل سهم."""
     mode = _ctl_get()
     out = [f"📌 <b>الداخلين قريباً</b> | التحكم: {_CTL_NAMES[mode]}", "", "🟢 <b>الشراء المجدول</b>"]
     pend = [r for r in _rv_sorted_records() if r.get('m2_state') == 'PENDING']
-    pend.sort(key=lambda r: _score(_structure(r['sym'], _parse_date(r.get('signal_bar_date'))), 'BUY'),
+    pend.sort(key=lambda r: _rank_full(_structure(r['sym'], _parse_date(r.get('signal_bar_date'))), 'BUY'),
               reverse=True)
     for i, r in enumerate(pend, 1):
         st = _structure(r['sym'], _parse_date(r.get('signal_bar_date')),
@@ -12543,7 +12570,7 @@ def _m2s_order_text():
             v = "✅ مستوفي شرط المنطقة والقمة"
         else:
             v = f"❌ لن يدخل: {st['why']}"
-        out.append(f"{i}. <b>{_h(r['sym'])}</b> | شروط {_score_label(st, 'BUY')} | {r.get('m2_day')} | {v}")
+        out.append(f"{i}. <b>{_h(r['sym'])}</b> | شروط {_score_label(st, 'BUY')}{_wick_text(st, 'BUY')} | {r.get('m2_day')} | {v}")
     if not pend:
         out.append("لا يوجد.")
     day = _rv_next_trading_day(last_completed_trading_date())
@@ -12557,7 +12584,7 @@ def _m2s_order_text():
         if mode in ('NO_SHORT', 'NONE'):
             no.append((_score(st, 'SHORT'), f"<b>{_h(sym)}</b> | ⛔ البيع متوقف"))
         elif st and st['decision'] == 'SHORT':
-            ok.append(f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')} ✅")
+            ok.append(f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')}{_wick_text(st, 'SHORT')} ✅")
         else:
             no.append((_score(st, 'SHORT'),
                        f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')} ❌ {st['why'] if st else 'البيانات غير مكتملة'}"))
@@ -13430,7 +13457,7 @@ def _m2s_candidates(data, today):
         cands.setdefault(key, (sym, float(rec['signal_close'])))
     order = sorted(cands, key=lambda k: _m2s_rank_key(cands[k][0], k.split('|', 1)[1], cands[k][1]))
     # الأكثر استيفاءً أولاً، وعند التساوي يبقى ترتيب الشمعة والمقاومة (الفرز مستقر)
-    order.sort(key=lambda k: _score(_structure(cands[k][0], _parse_date(k.split('|', 1)[1])), 'SHORT'),
+    order.sort(key=lambda k: _rank_full(_structure(cands[k][0], _parse_date(k.split('|', 1)[1])), 'SHORT'),
                reverse=True)
     return [(k, cands[k][0], cands[k][1]) for k in order]
 
