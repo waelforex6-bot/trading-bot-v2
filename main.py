@@ -13026,7 +13026,8 @@ def _generate_ready_chart(sym):
                 cap.append("👀 لسه مش مرشح: مستني رفض من المقاومة")
             if not wk_ok:
                 cap.append(f"❌ لن يدخل حالياً: {wk_text}")
-            cap.append(_gap_text(sym, side, _rv_next_trading_day(st['last_date']), st['last_close']).strip())
+            if wk_ok:   # النسبة محسوبة على حالات الأسبوعي المتوافق فقط
+                cap.append(_gap_text(sym, side, _rv_next_trading_day(st['last_date']), st['last_close']).strip())
     elif sig_date:
         cap.append("❔ تعذّر تحديد المنطقة والقمة")
 
