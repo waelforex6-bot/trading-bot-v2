@@ -6234,7 +6234,13 @@ def _structure_eval(df, sig_date, is_crypto):
     # البعد عن المنطقة (%) ولون الشمعة
     dist_short = max(0.0, zone['low'] - cc) / cc * 100.0 if zone and cc > 0 else 99.0
     dist_buy = max(0.0, cc - zone['high']) / cc * 100.0 if zone and cc > 0 else 99.0
-    return {'dist_short_pct': dist_short, 'dist_buy_pct': dist_buy,
+    # أول يوم تتحقق فيه حالة الشراء (لا نطارد كسر قديم)
+    was_buy = bool(len(closes) > 1 and zone and broke_at is not None and broke_at < len(closes) - 1
+                   and closes[-2] > prev_high and closes[-2] > zone['high']
+                   and all(c >= zone['low'] for c in closes[broke_at:-1]))
+    prev_close = float(closes[-2]) if len(closes) > 1 else ref
+    return {'buy_fresh': decision == 'BUY' and not was_buy, 'prev_close': prev_close,
+            'last_open': co, 'dist_short_pct': dist_short, 'dist_buy_pct': dist_buy,
             'red_body_pct': abs(cc - co) / co * 100.0 if co > 0 and cc < co else 0.0,
             'rejected': rejected,
             'green_body_pct': abs(cc - co) / co * 100.0 if co > 0 and cc > co else 0.0,
@@ -12245,7 +12251,7 @@ def _rv_m2_process(key, now_et):
     op = _rv_next_open(r)
     if not op:
         return   # لا شراء قبل التأكد من عدم وجود فجوة هبوط
-    if _rv_gap_type(op, float(r['signal_close'])) == 'DOWN':
+    if _rv_gap_type(op, float(r.get('gap_ref') or r['signal_close'])) == 'DOWN':
         _rv_m2_finish(key, 'SKIPPED', "الشمعة التالية فتحت بفجوة هبوط"); return
     today = now_et.date()
     if today < m2_day:
@@ -12379,10 +12385,60 @@ def _rv_m2_process(key, now_et):
             return
         _rv_m2_finish(key, 'SKIPPED', f"فشل التنفيذ: {msg}")
 
+# ─────────── متابعة الشراء طوال مدة الخزنة ───────────
+_buy_watch_last = [0.0]
+_BUY_REARM_REASONS = ('تحت القمة', 'كسر', 'لا توجد منطقة', 'عكس الاتجاه', 'الشمعة التالية فتحت',
+                      'الحد الأقصى', 'سقف القطاع', 'فاتت', 'انتهت جلسة')
+
+def _rv_can_rearm(r):
+    """لا نعيد تفعيل ما دخلناه أو ما رُفض يدوياً أو من الذكاء الاصطناعي أو الأخبار."""
+    if r.get('entry_method') or r.get('status') == 'WATCHING' or _is_crypto(r['sym']):
+        return False
+    if time.time() > float(r.get('expires_at', 0)):
+        return False
+    state = r.get('m2_state')
+    if state in (None, 'NOT_APPLICABLE'):
+        return True
+    return state in ('SKIPPED', 'MISSED') and str(r.get('m2_reason', '')).startswith(_BUY_REARM_REASONS)
+
+def _rv_buy_watch(now_et):
+    if time.time() - _buy_watch_last[0] < 300:
+        return
+    if not _is_regular_market_open(now_et) or _dip_deadline_passed(now_et):
+        return
+    _buy_watch_last[0] = time.time()
+    today = now_et.date()
+    with _ready_vault_lock:
+        items = [(k, dict(r)) for k, r in _ready_vault['records'].items()]
+    for key, r in items:
+        try:
+            d = _parse_date(r.get('signal_bar_date'))
+            if d is None or not _rv_can_rearm(r):
+                continue
+            st = _structure(r['sym'], d)
+            if not st or not st['buy_fresh'] or _rv_next_trading_day(st['last_date']) != today:
+                continue
+            if not _weekly_check(r['sym'], 'BUY')[0] or _rv_already_traded_since(r['sym'], d):
+                continue
+            with _ready_vault_lock:
+                rec = _ready_vault['records'].get(key)
+                if not rec or not _rv_can_rearm(rec):
+                    continue
+                rec.update(m2_state='PENDING', pending_method='M1', m2_day=today.isoformat(),
+                           m2_reason='', m2_attempts=0,
+                           next_bar_date=st['last_date'].isoformat(), next_bar_open=st['last_open'],
+                           next_bar_close=st['last_close'], gap_ref=st['prev_close'])
+            _rv_save()
+            send_telegram(f"🟢 <b>تحقق شرط الشراء: {_h(r['sym'])}</b>\n"
+                          f"كسر يوم {st['last_date']} (إشارة {d}) - سيُفحص للدخول اليوم")
+        except Exception as e:
+            print(f"   ⚠️ buy watch {key}: {e}")
+
 def _rv_m2_tick():
     if not (READY_VAULT_ENABLED and M1_GREEN_ENABLED):
         return
     now_et = datetime.now(ET)
+    _rv_buy_watch(now_et)
     with _ready_vault_lock:
         keys = [k for k, r in _ready_vault['records'].items() if r.get('m2_state') == 'PENDING']
     for k in sorted(keys, key=_buy_priority, reverse=True):
@@ -12768,10 +12824,10 @@ def _record_score(r):
     """ترتيب الخزنة = ترتيب الدخول: المؤهل للدخول أولاً، ثم اكتمال الشروط، ثم الدرجة."""
     none = (0, 0, 0.0, 0.0)
     sig = _parse_date(r.get('signal_bar_date'))
-    if sig is None or r.get('entry_method') or r.get('m2_state') in ('SKIPPED', 'MISSED'):
+    if sig is None or r.get('entry_method'):
         return none
     short_due = not _is_crypto(r['sym'])       # متابعة طول مدة الخزنة
-    buy_due = r.get('status') == 'WATCHING' or r.get('m2_state') == 'PENDING'
+    buy_due = short_due or r.get('status') == 'WATCHING' or r.get('m2_state') == 'PENDING'
     if not (short_due or buy_due):
         return none
     st = _structure(r['sym'], sig)
