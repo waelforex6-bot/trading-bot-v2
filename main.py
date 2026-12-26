@@ -12598,7 +12598,7 @@ def _gap_dir(open_price, prev_close):
 
 def _gap_history(df, side, is_crypto=False):
     """{اتجاه الفجوة: [مرات صعود الشمعة التالية، مرات الهبوط، الإجمالي]} دون النظر للمستقبل."""
-    stats = {k: [0, 0, 0] for k in ('up', 'down', 'flat')}
+    stats = {k: [0, 0, 0, 0.0, 0, 0.0, 0] for k in ('up', 'down', 'flat')}
     start = df['d'].iloc[-1] - timedelta(days=365 * GAP_STATS_YEARS)
     n = LEVELS_DAILY_PIVOT_N
     if WEEKLY_FILTER_ENABLED:   # نفس حساب الأسبوعي المستخدم في الدخول، أسابيع مكتملة فقط
@@ -12644,6 +12644,15 @@ def _gap_history(df, side, is_crypto=False):
         x[0] += int(day['close'] > day['open'])
         x[1] += int(day['close'] < day['open'] and not stopped)
         x[2] += 1
+        # العائد % من الافتتاح: البيع يخرج عند الوقف لو ضُرب، وإلا عند الإغلاق
+        if side == 'SHORT':
+            ret = -M2_SHORT_STOP_PCT * 100.0 if stopped else (o2 - float(day['close'])) / o2 * 100.0
+        else:
+            ret = (float(day['close']) - o2) / o2 * 100.0
+        if ret > 0:
+            x[3] += ret; x[4] += 1
+        elif ret < 0:
+            x[5] += -ret; x[6] += 1
     return stats
 
 def _gap_stats(sym, side):
@@ -12661,13 +12670,15 @@ def _gap_stats(sym, side):
     return _gap_cache[key]
 
 def _gap_line(label, x, side):
-    up, down, total = x
+    up, down, total, win_sum, win_n, loss_sum, loss_n = x
     if not total:
         return f"{label}: لا توجد حالات سابقة"
     wins = down if side == 'SHORT' else up     # البيع ينجح بالهبوط والشراء بالصعود
     weak = " ⚠️ عينة قليلة" if total < GAP_MIN_SAMPLES else ""
     return (f"احتمال نجاح الشمعة القادمة: {wins / total * 100:.0f}% "
-            f"({wins} من {total} | {label}{' + الأسبوعي' if WEEKLY_FILTER_ENABLED else ''}){weak}")
+            f"({wins} من {total} | {label}{' + الأسبوعي' if WEEKLY_FILTER_ENABLED else ''}){weak}\n"
+            f"      💰 متوسط المكسب {win_sum / max(win_n, 1):.2f}% | متوسط الخسارة {loss_sum / max(loss_n, 1):.2f}% "
+            f"| الصافي للصفقة {(win_sum - loss_sum) / total:+.2f}%")
 
 _gap_pending = set()
 _gap_pending_lock = threading.Lock()
@@ -12754,17 +12765,25 @@ def _score_label(st, side):
     return f"{round(_score(st, side)[1] * total)}/{total}"
 
 def _record_score(r):
-    """للخزنة: الإشارات النشطة فقط تُقيَّم، والمنتهية/المنفذة تنزل آخر القائمة."""
+    """ترتيب الخزنة = ترتيب الدخول: المؤهل للدخول أولاً، ثم اكتمال الشروط، ثم الدرجة."""
+    none = (0, 0, 0.0, 0.0)
     sig = _parse_date(r.get('signal_bar_date'))
     if sig is None or r.get('entry_method') or r.get('m2_state') in ('SKIPPED', 'MISSED'):
-        return (0, 0.0, 0, 0)
-    short_due = (not _is_crypto(r['sym'])
-                 and _rv_next_trading_day(sig) > last_completed_trading_date())
+        return none
+    short_due = not _is_crypto(r['sym'])       # متابعة طول مدة الخزنة
     buy_due = r.get('status') == 'WATCHING' or r.get('m2_state') == 'PENDING'
     if not (short_due or buy_due):
-        return (0, 0.0, 0, 0)
+        return none
     st = _structure(r['sym'], sig)
-    return max([_rank_full(st, side) for side, due in (('BUY', buy_due), ('SHORT', short_due)) if due])
+    scores = []
+    for side, due in (('BUY', buy_due), ('SHORT', short_due)):
+        if not (due and st):
+            continue
+        trend = _weekly_cache.get((r['sym'], datetime.now(ET).date()))   # من غير اتصال بالشبكة
+        eligible = (st['decision'] == side and (side == 'BUY' or st['rejected'])
+                    and trend in (None, 'UP' if side == 'BUY' else 'DOWN'))
+        scores.append((int(eligible),) + _rank_full(st, side))
+    return max(scores, default=none)
 
 def _buy_priority(key):
     with _ready_vault_lock:
