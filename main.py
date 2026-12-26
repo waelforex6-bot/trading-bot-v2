@@ -13678,17 +13678,26 @@ def _m2s_details_report():
         d = _parse_date(sig)
         if d is None or _is_crypto(sym):
             continue
-        r = data.get(f"{sym}|{sig}")
+        # آخر محاولة: مفاتيح المتابعة الأسبوعية فيها تاريخ شمعة الرفض
+        keys = sorted((k for k in data if k.split('|')[:2] == [sym, str(sig)]),
+                      key=lambda k: k.split('|')[-1])
+        r = data[keys[-1]] if keys else None
         if not r:
-            day = _rv_next_trading_day(d)
-            if day > today:
-                text = "⏳ تنتظر الافتتاح"
+            st = _structure(sym, d)
+            if st is None:
+                text = "❔ البيانات غير مكتملة"
+            elif st['decision'] != 'SHORT':
+                text = f"❌ لن يباع: {st['why']}"
+            elif not st['rejected']:
+                text = "👀 تحت المراقبة: آخر شمعة ما فيهاش رفض من المقاومة"
+            elif _rv_next_trading_day(st['last_date']) >= today:
+                text = "⏳ فيه رفض، ينتظر الافتتاح"
             else:
-                text = "❔ لا يوجد سجل محاولة (البوت لم يكن شغالاً وقت الدخول، أو قبل إضافة الطريقة)"
+                text = "❔ لا يوجد سجل محاولة"
         else:
             state = r['state']
             if state == 'OPEN':
-                text = (f"🟠 مفتوحة | {_m2s_spread_text(r)} | بيع {r['entry']:.2f} | وقف {r['entry'] * (1 + M2_SHORT_STOP_PCT):.2f}"
+                text = (f"🟠 مفتوحة | {_m2s_spread_text(r)} | بيع {r['entry']:.2f} | وقف {r.get('lock_stop') or r['entry'] * (1 + M2_SHORT_STOP_PCT):.2f}"
                         if r.get('entry') else "🟠 أُرسل الأمر ولم يتأكد التنفيذ")
             elif state == 'CLOSED':
                 text = f"✅ مغلقة ({r.get('reason')}) | بيع {r['entry']:.2f}"
