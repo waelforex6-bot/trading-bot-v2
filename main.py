@@ -6221,12 +6221,22 @@ def _structure_eval(df, sig_date, is_crypto):
     body = abs(sc - so) / so * 100.0 if so > 0 else 0.0
     upper_wick, lower_wick = 0.0, 0.0
     # بيع: ذيل علوي لمس المقاومة والإغلاق لم يخترقها
-    if zone and so > 0 and sh >= zone['low'] and sc <= zone['high']:
-        upper_wick = max(0.0, sh - max(so, sc)) / so * 100.0
+    ch = float(cur['high'])
+    if zone and co > 0 and ch >= zone['low'] and cc <= zone['high']:
+        upper_wick = max(0.0, ch - max(co, cc)) / co * 100.0
+    # رفض واضح: لمس المقاومة وأغلق تحتها بذيل علوي، من غير أي إغلاق فوقها منذ الإشارة
+    rejected = bool(zone and broke_at is None and upper_wick > 0 and cc < zone['low'])
     # شراء: ذيل سفلي لمس المقاومة المكسورة (الدعم الجديد) والإغلاق فوقها
     if zone and held and co > 0 and cl <= zone['high'] and cc > zone['high']:
         lower_wick = max(0.0, min(co, cc) - cl) / co * 100.0
-    return {'body_pct': body, 'upper_wick_pct': upper_wick, 'lower_wick_pct': lower_wick,
+    # البعد عن المنطقة (%) ولون الشمعة
+    dist_short = max(0.0, zone['low'] - cc) / cc * 100.0 if zone and cc > 0 else 99.0
+    dist_buy = max(0.0, cc - zone['high']) / cc * 100.0 if zone and cc > 0 else 99.0
+    return {'dist_short_pct': dist_short, 'dist_buy_pct': dist_buy,
+            'red_body_pct': abs(cc - co) / co * 100.0 if co > 0 and cc < co else 0.0,
+            'rejected': rejected,
+            'green_body_pct': abs(cc - co) / co * 100.0 if co > 0 and cc > co else 0.0,
+            'body_pct': body, 'upper_wick_pct': upper_wick, 'lower_wick_pct': lower_wick,
             'zone': zone, 'prev_high': prev_high, 'broke_high': broke_high,
             'broke_zone': broke_at is not None, 'flipped': held,
             'broke_date': since['d'].iloc[broke_at] if broke_at is not None else None,
@@ -12514,19 +12524,35 @@ def _score(st, side):
     return (int(st['decision'] == side), sum(map(bool, conds)) / len(conds),
             int(st['zone']['strong']), int(st['zone']['touches']))
 
-def _rank_full(st, side):
-    """الترتيب: الشروط وقوة المنطقة أولاً، ثم أطول ذيل رفض، ثم أطول جسم شمعة."""
-    base = _score(st, side)
+def _signal_points(st, side):
+    """درجة من 100: ذيل الرفض 40 + القرب من المنطقة 30 + جسم الشمعة في الاتجاه 15 + قوة المنطقة 15."""
     if not st or not st['zone']:
-        return base + (0.0, 0.0)
-    wick = st['upper_wick_pct'] if side == 'SHORT' else st['lower_wick_pct']
-    return base + (round(wick, 1), round(st['body_pct'], 2))
+        return 0.0
+    short = side == 'SHORT'
+    wick = st['upper_wick_pct'] if short else st['lower_wick_pct']
+    dist = st['dist_short_pct'] if short else st['dist_buy_pct']
+    body = st['red_body_pct'] if short else st['green_body_pct']
+    zone = st['zone']
+    return round(40 * min(wick / 2.0, 1.0)
+                 + 30 * max(0.0, 1.0 - dist / 3.0)
+                 + 15 * min(body / 3.0, 1.0)
+                 + (8 if zone['strong'] else 0) + 7 * min(zone['touches'] / 3.0, 1.0), 1)
+
+def _rank_full(st, side):
+    """الترتيب: اكتمال الشروط أولاً، ثم مجموع العلامات."""
+    base = _score(st, side)
+    return base[:2] + (_signal_points(st, side),)
 
 def _wick_text(st, side):
-    if not st:
+    if not st or not st['zone']:
         return ""
-    wick = st['upper_wick_pct'] if side == 'SHORT' else st['lower_wick_pct']
-    return f" | ذيل رفض {wick:.1f}% | جسم {st['body_pct']:.1f}%"
+    short = side == 'SHORT'
+    wick = st['upper_wick_pct'] if short else st['lower_wick_pct']
+    dist = st['dist_short_pct'] if short else st['dist_buy_pct']
+    body = st['red_body_pct'] if short else st['green_body_pct']
+    color = 'حمرا' if short else 'خضرا'
+    return (f" | قوة {_signal_points(st, side):.0f}/100 | ذيل {wick:.1f}% | "
+            f"بُعد عن المنطقة {dist:.1f}% | شمعة {color} {body:.1f}%")
 
 def _score_label(st, side):
     total = 3 if side == 'BUY' else 2
@@ -12579,17 +12605,27 @@ def _m2s_order_text():
     out += ["", f"🔴 <b>ترتيب البيع ({day})</b>"]
     ok, no = [], []
     for key, sym, sig_close in _m2s_candidates(data, day):
-        sig = _parse_date(key.split('|', 1)[1])
-        st = _structure(sym, sig, need_date=sig)
+        parts = key.split('|')
+        st = _structure(sym, _parse_date(parts[1]), need_date=_parse_date(parts[-1]))
         if mode in ('NO_SHORT', 'NONE'):
             no.append((_score(st, 'SHORT'), f"<b>{_h(sym)}</b> | ⛔ البيع متوقف"))
-        elif st and st['decision'] == 'SHORT':
+        elif st and st['decision'] == 'SHORT' and st['rejected']:
             ok.append(f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')}{_wick_text(st, 'SHORT')} ✅")
         else:
             no.append((_score(st, 'SHORT'),
                        f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')} ❌ {st['why'] if st else 'البيانات غير مكتملة'}"))
     out += [f"{i}. {x}" for i, x in enumerate(ok, 1)] or ["لا يوجد مرشح مستوفي."]
     out += [f"• {x}" for _, x in sorted(no, key=lambda n: n[0], reverse=True)]
+    watch = []
+    for rec in _rv_sorted_records():
+        d = _parse_date(rec.get('signal_bar_date'))
+        if d is None or _is_crypto(rec['sym']):
+            continue
+        st = _structure(rec['sym'], d)
+        if st and st['decision'] == 'SHORT' and not st['rejected']:
+            watch.append(_h(rec['sym']))
+    if watch:
+        out += ["", "👀 تحت المراقبة (مستني رفض من المقاومة): " + "، ".join(watch)]
     out.append("⚠️ الدخول الفعلي يتوقف أيضاً على فحوص البوت وقت الافتتاح (الفجوة، السبريد، الحدود).")
     return "\n".join(out)
 
@@ -13266,6 +13302,56 @@ def _m2s_free_qty(sym):
         time.sleep(0.5)
     return False
 
+def _m2s_protect(r):
+    """تأمين البيع: ربح 2% = الوقف لسعر الدخول، ربح 2.5% = وقف متحرك 1% بأرضية 1%."""
+    if not PROFIT_LOCK_ENABLED:
+        return False
+    try:
+        price = _get_latest_price(r['sym'])
+        if not price or price <= 0:
+            return False
+        entry = r['entry']
+        r['best'] = max(r.get('best', 0.0), (entry - price) / entry * 100.0)
+        if r['best'] >= PROFIT_LOCK_TRAIL_START:
+            lock = max(PROFIT_LOCK_TRAIL_FLOOR, r['best'] - PROFIT_LOCK_TRAIL_GAP_PCT)
+        elif r['best'] >= PROFIT_LOCK_HALF_SELL_PCT:
+            lock = 0.1
+        else:
+            return False
+        target = round(entry * (1 - lock / 100.0), 2)
+        if target >= r.get('lock_stop', float('inf')) and price < r['lock_stop']:
+            return False
+        target = min(target, r.get('lock_stop', target))
+        if price >= target:   # السعر رجع للمستوى المؤمَّن: إغلاق فوري
+            _m2s_order_cancel_wait(r['stop_id'])
+            _, sst, _, sp = _m2s_order(r['stop_id'])
+            if sst == 'filled':
+                _m2s_close_record(r, sp, 'وقف تأمين الربح')
+                return True
+            qty = min(r['qty'], abs(_m2s_position_qty(r['sym'])))
+            if sst in ('canceled', 'expired') and qty > 0:
+                cover = trading.submit_order(MarketOrderRequest(
+                    symbol=r['sym'], qty=qty, side=OrderSide.BUY, time_in_force=TimeInForce.DAY))
+                r.update(cover_id=str(cover.id), cover_reason='تأمين الربح')
+            return True
+        new = trading.replace_order_by_id(r['stop_id'], ReplaceOrderRequest(stop_price=target))
+        r.update(stop_id=str(new.id), stop_fixed=True, lock_stop=target)
+        send_telegram(f"🔒 {_h(r['sym'])}: الوقف اتنقل إلى {target:.2f} لتأمين البيع")
+        return True
+    except Exception as e:
+        print(f"   ⚠️ m2 protect {r['sym']}: {e}")
+        return False
+
+def _m2s_order_cancel_wait(order_id):
+    try:
+        trading.cancel_order_by_id(order_id)
+    except Exception as e:
+        print(f"   ⚠️ m2 cancel: {e}")
+    for _ in range(10):
+        if _m2s_order(order_id)[1] in ('canceled', 'filled', 'expired'):
+            return
+        time.sleep(0.5)
+
 def _m2s_manage(r, secs_to_close):
     if r['state'] == 'SENDING':
         try:
@@ -13302,7 +13388,7 @@ def _m2s_manage(r, secs_to_close):
         if r.get('stop_id'):
             _, sst, sq, sp = _m2s_order(r['stop_id'])
             if sst == 'filled':
-                return _m2s_close_record(r, sp, 'وقف 3%')
+                return _m2s_close_record(r, sp, 'وقف تأمين الربح' if r.get('lock_stop') else 'وقف 3%')
             target = round(fp * (1 + M2_SHORT_STOP_PCT), 2)
             if not r.get('stop_fixed') and sst in ('new', 'accepted'):
                 try:   # ضبط الوقف على سعر التنفيذ الفعلي
@@ -13311,6 +13397,9 @@ def _m2s_manage(r, secs_to_close):
                     return
                 except Exception as e:
                     print(f"   ⚠️ m2 stop adjust {r['sym']}: {e}")
+    if secs_to_close is not None and r.get('stop_id') and not r.get('cover_id'):
+        if _m2s_protect(r):
+            return
     if r.get('cover_id'):
         _, cst, cq, cp = _m2s_order(r['cover_id'])
         if cst == 'filled':
@@ -13420,14 +13509,18 @@ def _m2s_try_entry(data, key, sym, sig_close, today):
     if not ok:
         data[key] = {'sym': sym, 'state': 'ERROR', 'reason': why}   # يعاد الفحص داخل النافذة
         return
-    sig_date = _parse_date(key.split('|', 1)[1])
-    st = _structure(sym, sig_date, need_date=sig_date)
+    parts = key.split('|')
+    sig_date = _parse_date(parts[1])
+    st = _structure(sym, sig_date, need_date=_parse_date(parts[-1]))
     if st is None:
         data[key] = {'sym': sym, 'state': 'ERROR', 'reason': 'تعذّر تحديد المنطقة والقمة'}
         return
     if st['decision'] != 'SHORT':
         data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': st['why']}
         _m2s_msg(f"{sym}: لم يدخل ({st['why']})")
+        return
+    if not st['rejected'] or _rv_next_trading_day(st['last_date']) != today:
+        data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': 'لا يوجد رفض من المقاومة في آخر شمعة'}
         return
     _m2s_enter(data, key, sym)
     if data.get(key, {}).get('state') in ('SENDING', 'OPEN'):
@@ -13478,22 +13571,37 @@ def _m2s_rank_key(sym, sig_date, sig_close):
         _m2s_rank_cache[ck] = (-body, dist)
     return (-body, dist)
 
+_m2s_watch_cache = {}
+
+def _m2s_watch_state(sym, sig_date, today):
+    ck = (sym, sig_date, today)
+    st = _m2s_watch_cache.get(ck)
+    if st is None:
+        st = _structure(sym, sig_date)
+        if st and _rv_next_trading_day(st['last_date']) == today:
+            _m2s_watch_cache[ck] = st   # تُحفظ فقط لو البيانات مكتملة
+    return st
+
 def _m2s_candidates(data, today):
     """مرشحو بيع اليوم: الأطول شمعة إشارة أولاً، ثم الأقرب للمقاومة."""
     cands = {}
     for key, r in data.items():
         if r['state'] == 'PENDING' and r['day'] == today.isoformat():
             cands[key] = (r['sym'], float(r['sig_close']))
-    for rec in _rv_sorted_records():
+    for rec in _rv_sorted_records():   # كل سهم تحت المراقبة في الخزنة
         sym, d = rec['sym'], _parse_date(rec.get('signal_bar_date'))
-        key = f"{sym}|{rec.get('signal_bar_date')}"
-        if (d is None or _is_crypto(sym) or data.get(key, {}).get('state', 'ERROR') != 'ERROR'
-                or _rv_next_trading_day(d) != today):
+        if d is None or _is_crypto(sym):
             continue
-        cands.setdefault(key, (sym, float(rec['signal_close'])))
-    order = sorted(cands, key=lambda k: _m2s_rank_key(cands[k][0], k.split('|', 1)[1], cands[k][1]))
+        st = _m2s_watch_state(sym, d, today)
+        if not st or st['decision'] != 'SHORT' or not st['rejected'] \
+                or _rv_next_trading_day(st['last_date']) != today:
+            continue
+        key = f"{sym}|{rec.get('signal_bar_date')}|{st['last_date'].isoformat()}"
+        if data.get(key, {}).get('state', 'ERROR') == 'ERROR':
+            cands.setdefault(key, (sym, float(st['last_close'])))
+    order = sorted(cands, key=lambda k: _m2s_rank_key(cands[k][0], k.split('|')[1], cands[k][1]))
     # الأكثر استيفاءً أولاً، وعند التساوي يبقى ترتيب الشمعة والمقاومة (الفرز مستقر)
-    order.sort(key=lambda k: _rank_full(_structure(cands[k][0], _parse_date(k.split('|', 1)[1])), 'SHORT'),
+    order.sort(key=lambda k: _rank_full(_structure(cands[k][0], _parse_date(k.split('|')[1])), 'SHORT'),
                reverse=True)
     return [(k, cands[k][0], cands[k][1]) for k in order]
 
