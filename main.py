@@ -12643,8 +12643,29 @@ def _gap_line(label, x, side):
     return (f"احتمال نجاح الشمعة القادمة: {wins / total * 100:.0f}% "
             f"({wins} من {total} | {label}{' + الأسبوعي' if WEEKLY_FILTER_ENABLED else ''}){weak}")
 
-def _gap_text(sym, side, day, prev_close):
+_gap_pending = set()
+_gap_pending_lock = threading.Lock()
+_gap_worker_lock = threading.Lock()   # سهم واحد في المرة
+
+def _gap_background(sym, side, key):
     try:
+        with _gap_worker_lock:
+            _gap_stats(sym, side)
+    except Exception as e:
+        print(f"   ⚠️ gap stats {sym}: {e}")
+    finally:
+        with _gap_pending_lock:
+            _gap_pending.discard(key)
+
+def _gap_text(sym, side, day, prev_close, wait=False):
+    try:
+        key = (sym, side, datetime.now(ET).date())
+        if not wait and key not in _gap_cache:
+            with _gap_pending_lock:
+                if key not in _gap_pending:
+                    _gap_pending.add(key)
+                    threading.Thread(target=_gap_background, args=(sym, side, key), daemon=True).start()
+            return "   📊 جاري حساب التاريخ... افتح الخزنة تاني بعد كام دقيقة"
         stats = _gap_stats(sym, side)
         if not stats:
             return "   📊 التاريخ: البيانات غير متاحة"
@@ -13074,13 +13095,16 @@ def _chart_handle_callback(cq, data):
     mid = (cq.get("message") or {}).get("message_id") if act == "chartr" else None
     threading.Thread(target=_chart_show, args=(sym, mid), daemon=True).start()
 
+def _m2s_send_order_view():
+    try:
+        _send_long_telegram(_m2s_order_text().split("\n"), disable_notification=True)
+    except Exception as e:
+        print(f"   ⚠️ m2 order view: {e}")
+
 def _rv_send_vault_page(page=0, edit_msg_id=None):
     try:
         if page == 0 and not edit_msg_id:
-            try:
-                _send_long_telegram(_m2s_order_text().split("\n"), disable_notification=True)
-            except Exception as e:
-                print(f"   ⚠️ m2 order view: {e}")
+            threading.Thread(target=_m2s_send_order_view, daemon=True).start()
         text, kb = _rv_build_page(page)
         if edit_msg_id:
             if _rv_edit_text(edit_msg_id, text, kb):
@@ -13338,7 +13362,7 @@ def _m2s_send_gap(sym):
         d = next((_parse_date(x.get('signal_bar_date')) for x in _rv_sorted_records() if x['sym'] == sym), None)
         st = _structure(sym, d) if d else None
         prev = st['last_close'] if st else None
-        send_telegram(f"📊 {_h(sym)} - تاريخ نمط الرفض (5 سنوات)\n{_gap_text(sym, 'SHORT', today, prev)}")
+        send_telegram(f"📊 {_h(sym)} - تاريخ نمط الرفض (5 سنوات)\n{_gap_text(sym, 'SHORT', today, prev, wait=True)}")
     except Exception as e:
         print(f"   ⚠️ gap notify {sym}: {e}")
 
