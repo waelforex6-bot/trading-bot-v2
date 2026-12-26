@@ -2523,6 +2523,7 @@ def start_telegram_listener():
                                     kwargs={"force_new_pin": False, "capture_snapshot": True, "view": "main", "page": 0},
                                     daemon=True
                                 ).start()
+                                threading.Thread(target=_manual_scan, daemon=True).start()
                             else:
                                 _tg_answer_callback(cq.get("id"), f"عرض: {tab_name}")
                                 threading.Thread(
@@ -11827,6 +11828,31 @@ def run_scanner_once():
     except Exception as e:
         print(f"   ⚠️ report/send: {e}")
 
+_scan_run_lock = threading.Lock()   # يمنع تشغيل فحصين في نفس الوقت
+
+def _run_scan_locked():
+    if not _scan_run_lock.acquire(blocking=False):
+        return False
+    try:
+        run_scanner_once()
+        return True
+    finally:
+        _scan_run_lock.release()
+
+def _manual_scan():
+    try:
+        if not SCANNER_ENABLED:
+            send_telegram("⚠️ الفحص متوقف من الإعدادات (SCANNER_ENABLED)")
+            return
+        send_telegram("🔎 بدأ فحص كامل الآن على آخر شمعة مكتملة... ممكن ياخد كام دقيقة")
+        if _run_scan_locked():
+            send_telegram("✅ انتهى الفحص. ابعت 6 لعرض الخزنة")
+        else:
+            send_telegram("⏳ فيه فحص شغال بالفعل، استنى لما يخلص")
+    except Exception as e:
+        print(f"   ⚠️ manual scan: {e}")
+        send_telegram(f"⚠️ الفحص فشل: {_h(e)}")
+
 def start_scanner_scheduler(interval_sec=None):
     interval = interval_sec if interval_sec else SCANNER_INTERVAL_SEC
     def loop():
@@ -11835,7 +11861,7 @@ def start_scanner_scheduler(interval_sec=None):
             try:
                 now_et = datetime.now(ET)
                 if now_et.weekday() != 5:
-                    run_scanner_once()
+                    _run_scan_locked()
             except Exception as e:
                 print(f"   ⚠️ scanner loop: {e}")
             in_rth = _is_regular_market_open()
