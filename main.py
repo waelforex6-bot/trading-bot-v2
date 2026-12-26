@@ -52,6 +52,7 @@ from alpaca.trading.enums import (
     OrderSide, TimeInForce, QueryOrderStatus, AssetClass, AssetStatus, OrderClass
 )
 import yfinance as yf
+import bisect
 import finnhub
 from dotenv import load_dotenv
 
@@ -12265,6 +12266,11 @@ def _rv_m2_process(key, now_et):
         return   # بيانات ناقصة: لا شراء، وتعاد المحاولة
     if st['decision'] != 'BUY':
         _rv_m2_finish(key, 'SKIPPED', st['why']); return
+    wk_ok, wk_text = _weekly_check(sym, 'BUY')
+    if wk_ok is None:
+        return   # بيانات غير متاحة: لا شراء، وتعاد المحاولة
+    if not wk_ok:
+        _rv_m2_finish(key, 'SKIPPED', f"عكس الاتجاه الأسبوعي ({wk_text})"); return
 
     price = _get_latest_price(sym)
     if price is None or price <= 0:
@@ -12554,6 +12560,148 @@ def _wick_text(st, side):
     return (f" | قوة {_signal_points(st, side):.0f}/100 | ذيل {wick:.1f}% | "
             f"بُعد عن المنطقة {dist:.1f}% | شمعة {color} {body:.1f}%")
 
+# ─────────── احتمالات تاريخية (5 سنوات) حسب النمط والفجوة - للعرض فقط ───────────
+GAP_STATS_YEARS = 5
+GAP_MIN_PCT = 0.1          # أقل من كده يعتبر بدون فجوة
+GAP_MIN_SAMPLES = 20       # أقل من كده العينة ضعيفة
+_gap_cache = {}
+
+def _gap_dir(open_price, prev_close):
+    g = (open_price - prev_close) / prev_close * 100.0
+    return 'up' if g >= GAP_MIN_PCT else 'down' if g <= -GAP_MIN_PCT else 'flat'
+
+def _gap_history(df, side, is_crypto=False):
+    """{اتجاه الفجوة: [مرات صعود الشمعة التالية، مرات الهبوط، الإجمالي]} دون النظر للمستقبل."""
+    stats = {k: [0, 0, 0] for k in ('up', 'down', 'flat')}
+    start = df['d'].iloc[-1] - timedelta(days=365 * GAP_STATS_YEARS)
+    n = LEVELS_DAILY_PIVOT_N
+    if WEEKLY_FILTER_ENABLED:   # نفس حساب الأسبوعي المستخدم في الدخول، أسابيع مكتملة فقط
+        w = pd.Series(df['close'].values, index=pd.to_datetime(df['d'])).resample('W-FRI').last().dropna()
+        ema = w.ewm(span=WEEKLY_EMA_LEN, adjust=False).mean()
+        weeks = [x.date() for x in w.index]
+        wc, we = w.tolist(), ema.tolist()
+    for i in range(61, len(df)):            # i = يوم الدخول ، i-1 = شمعة النمط
+        if df['d'].iloc[i] < start:
+            continue
+        sig = df.iloc[i - 1]
+        before = df.iloc[max(0, i - 1 - LEVELS_FETCH_BARS):i - 1].reset_index(drop=True)
+        ref = float(before['close'].iloc[-1])
+        above = sorted((z for z in _lv_zones_from_df(before, is_crypto) if z['high'] >= ref),
+                       key=lambda z: z['high'])
+        if not above:
+            continue
+        zone = above[0]
+        o, h, c = float(sig['open']), float(sig['high']), float(sig['close'])
+        if side == 'SHORT':      # رفض من المقاومة
+            hit = h >= zone['low'] and c < zone['low'] and h > max(o, c)
+        else:                    # اختراق المقاومة والقمة السابقة
+            hs = before['high'].tolist()
+            peaks = [k for k in range(n, len(hs) - n)
+                     if all(hs[k] > hs[k - j] and hs[k] > hs[k + j] for j in range(1, n + 1))]
+            hit = bool(peaks) and c > zone['high'] and c > hs[peaks[-1]]
+        if not hit:
+            continue
+        day = df.iloc[i]
+        if WEEKLY_FILTER_ENABLED:
+            d = day['d']
+            k = bisect.bisect_right(weeks, d - timedelta(days=(d.weekday() - 4) % 7 or 7)) - 1
+            if k < WEEKLY_EMA_LEN + 9:
+                continue
+            aligned = (wc[k] < we[k] < we[k - 1]) if side == 'SHORT' else (wc[k] > we[k] > we[k - 1])
+            if not aligned:
+                continue
+        o2 = float(day['open'])
+        if side == 'SHORT' and (o2 - c) / c * 100.0 < -M2_SHORT_MAX_GAP_DOWN_PCT:
+            continue          # البوت لا يبيع بعد فجوة هابطة كبيرة
+        stopped = side == 'SHORT' and float(day['high']) >= o2 * (1 + M2_SHORT_STOP_PCT)
+        x = stats[_gap_dir(float(day['open']), c)]
+        x[0] += int(day['close'] > day['open'])
+        x[1] += int(day['close'] < day['open'] and not stopped)
+        x[2] += 1
+    return stats
+
+def _gap_stats(sym, side):
+    key = (sym, side, datetime.now(ET).date())
+    if key not in _gap_cache:
+        df = yf.Ticker(_yf_symbol(sym)).history(period=f"{GAP_STATS_YEARS + 2}y", interval="1d",
+                                                auto_adjust=False)
+        if df is None or df.empty:
+            return None
+        df = df.rename(columns=str.lower).dropna(subset=['open', 'high', 'low', 'close'])
+        df['d'] = [x.date() for x in df.index]
+        df['timestamp'] = df.index
+        df = df[df['d'] < key[2]].reset_index(drop=True)   # من غير شمعة اليوم الناقصة
+        _gap_cache[key] = _gap_history(df, side)
+    return _gap_cache[key]
+
+def _gap_line(label, x, side):
+    up, down, total = x
+    if not total:
+        return f"{label}: لا توجد حالات سابقة"
+    wins = down if side == 'SHORT' else up     # البيع ينجح بالهبوط والشراء بالصعود
+    weak = " ⚠️ عينة قليلة" if total < GAP_MIN_SAMPLES else ""
+    return (f"احتمال نجاح الشمعة القادمة: {wins / total * 100:.0f}% "
+            f"({wins} من {total} | {label}{' + الأسبوعي' if WEEKLY_FILTER_ENABLED else ''}){weak}")
+
+def _gap_text(sym, side, day, prev_close):
+    try:
+        stats = _gap_stats(sym, side)
+        if not stats:
+            return "   📊 التاريخ: البيانات غير متاحة"
+        labels = {'up': 'فجوة صاعدة', 'down': 'فجوة هابطة', 'flat': 'بدون فجوة'}
+        op = _m2s_today_open(sym, day) if day == datetime.now(ET).date() else None
+        keys = [_gap_dir(op, prev_close)] if op and prev_close else ['up', 'down']
+        return "\n".join("   📊 " + _gap_line(labels[k], stats[k], side) for k in keys)
+    except Exception as e:
+        print(f"   ⚠️ gap stats {sym}: {e}")
+        return "   📊 التاريخ: تعذر الحساب"
+
+# ─────────── فلتر الفريم الأسبوعي: لا دخول عكس الاتجاه الكبير ───────────
+WEEKLY_FILTER_ENABLED = True
+WEEKLY_EMA_LEN = 20
+_weekly_cache = {}
+_WEEKLY_NAMES = {'UP': 'صاعد', 'DOWN': 'هابط', 'FLAT': 'غير واضح', None: 'غير متاح'}
+
+def _weekly_from_closes(daily_close, last_done):
+    """daily_close: سلسلة إغلاقات يومية بفهرس تاريخ. يستخدم الأسابيع المكتملة فقط."""
+    w = daily_close.resample('W-FRI').last().dropna()
+    w = w[[x.date() <= last_done for x in w.index]]
+    if len(w) < WEEKLY_EMA_LEN + 10:
+        return None
+    ema = w.ewm(span=WEEKLY_EMA_LEN, adjust=False).mean()
+    close, now, prev = float(w.iloc[-1]), float(ema.iloc[-1]), float(ema.iloc[-2])
+    if close > now and now > prev:
+        return 'UP'
+    if close < now and now < prev:
+        return 'DOWN'
+    return 'FLAT'
+
+def _weekly_trend(sym):
+    today = datetime.now(ET).date()
+    if (sym, today) not in _weekly_cache:
+        try:
+            df = yf.Ticker(_yf_symbol(sym)).history(period="3y", interval="1d", auto_adjust=False)
+            # آخر أسبوع مكتمل = ما قبل أسبوع اليوم (أو أسبوع اليوم لو في العطلة الأسبوعية)
+            week_end = today - timedelta(days=(today.weekday() - 4) % 7 or 7)
+            trend = _weekly_from_closes(df['Close'].dropna(), week_end)
+        except Exception as e:
+            print(f"   ⚠️ weekly {sym}: {e}")
+            return None
+        if trend is None:
+            return None
+        _weekly_cache[(sym, today)] = trend
+    return _weekly_cache[(sym, today)]
+
+def _weekly_check(sym, side):
+    """(True متوافق / False متعارض / None البيانات غير متاحة , الوصف)"""
+    if not WEEKLY_FILTER_ENABLED:
+        return True, ''
+    t = _weekly_trend(sym)
+    text = f"الأسبوعي {_WEEKLY_NAMES[t]}"
+    if t is None:
+        return None, text
+    return t == ('UP' if side == 'BUY' else 'DOWN'), text
+
 def _score_label(st, side):
     total = 3 if side == 'BUY' else 2
     return f"{round(_score(st, side)[1] * total)}/{total}"
@@ -12592,11 +12740,15 @@ def _m2s_order_text():
             v = "⛔ الشراء متوقف"
         elif st is None:
             v = "❔ البيانات غير مكتملة"
+        elif st['decision'] == 'BUY' and not _weekly_check(r['sym'], 'BUY')[0]:
+            v = f"❌ لن يدخل: {_weekly_check(r['sym'], 'BUY')[1]}"
         elif st['decision'] == 'BUY':
             v = "✅ مستوفي شرط المنطقة والقمة"
         else:
             v = f"❌ لن يدخل: {st['why']}"
         out.append(f"{i}. <b>{_h(r['sym'])}</b> | شروط {_score_label(st, 'BUY')}{_wick_text(st, 'BUY')} | {r.get('m2_day')} | {v}")
+        if st and st['decision'] == 'BUY':
+            out.append(_gap_text(r['sym'], 'BUY', _parse_date(r.get('m2_day')), st['last_close']))
     if not pend:
         out.append("لا يوجد.")
     day = _rv_next_trading_day(last_completed_trading_date())
@@ -12609,8 +12761,10 @@ def _m2s_order_text():
         st = _structure(sym, _parse_date(parts[1]), need_date=_parse_date(parts[-1]))
         if mode in ('NO_SHORT', 'NONE'):
             no.append((_score(st, 'SHORT'), f"<b>{_h(sym)}</b> | ⛔ البيع متوقف"))
+        elif st and st['decision'] == 'SHORT' and st['rejected'] and not _weekly_check(sym, 'SHORT')[0]:
+            no.append((_score(st, 'SHORT'), f"<b>{_h(sym)}</b> | ❌ {_weekly_check(sym, 'SHORT')[1]}"))
         elif st and st['decision'] == 'SHORT' and st['rejected']:
-            ok.append(f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')}{_wick_text(st, 'SHORT')} ✅")
+            ok.append(f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')}{_wick_text(st, 'SHORT')} ✅\n{_gap_text(sym, 'SHORT', day, sig_close)}")
         else:
             no.append((_score(st, 'SHORT'),
                        f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')} ❌ {st['why'] if st else 'البيانات غير مكتملة'}"))
@@ -13178,6 +13332,16 @@ def _m2s_has_open(sym):
 def _m2s_msg(text):
     print(f"   🅱️ {text}")
 
+def _m2s_send_gap(sym):
+    try:
+        today = datetime.now(ET).date()
+        d = next((_parse_date(x.get('signal_bar_date')) for x in _rv_sorted_records() if x['sym'] == sym), None)
+        st = _structure(sym, d) if d else None
+        prev = st['last_close'] if st else None
+        send_telegram(f"📊 {_h(sym)} - تاريخ نمط الرفض (5 سنوات)\n{_gap_text(sym, 'SHORT', today, prev)}")
+    except Exception as e:
+        print(f"   ⚠️ gap notify {sym}: {e}")
+
 def _m2s_spread_text(r):
     sp, op = r.get('spread'), r.get('open_price')
     text = f"السبريد وقت الدخول: {sp:.3f}%" if sp is not None else "السبريد وقت الدخول: غير مسجل"
@@ -13377,6 +13541,7 @@ def _m2s_manage(r, secs_to_close):
         r['entry'], r['qty'] = fp, fq
         if not r.get('notified'):
             r['notified'] = True
+            threading.Thread(target=_m2s_send_gap, args=(r['sym'],), daemon=True).start()
             try:
                 send_telegram(f"🔴 <b>دخل بيع على المكشوف: {_h(r['sym'])}</b>\n"
                               f"سعر التنفيذ: {fp:.2f} | الكمية: {fq:g}\n"
@@ -13521,6 +13686,13 @@ def _m2s_try_entry(data, key, sym, sig_close, today):
         return
     if not st['rejected'] or _rv_next_trading_day(st['last_date']) != today:
         data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': 'لا يوجد رفض من المقاومة في آخر شمعة'}
+        return
+    wk_ok, wk_text = _weekly_check(sym, 'SHORT')
+    if wk_ok is None:
+        data[key] = {'sym': sym, 'state': 'ERROR', 'reason': 'بيانات الأسبوعي غير متاحة'}
+        return
+    if not wk_ok:
+        data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': f'عكس الاتجاه الأسبوعي ({wk_text})'}
         return
     _m2s_enter(data, key, sym)
     if data.get(key, {}).get('state') in ('SENDING', 'OPEN'):
