@@ -12691,7 +12691,7 @@ def _gap_text(sym, side, day, prev_close, wait=False):
                 if key not in _gap_pending:
                     _gap_pending.add(key)
                     threading.Thread(target=_gap_background, args=(sym, side, key), daemon=True).start()
-            return "   📊 جاري حساب التاريخ... افتح الخزنة تاني بعد كام دقيقة"
+            return "   📊 جاري حساب النسبة... اضغط 🔄 تحديث أو افتحها تاني بعد دقيقة"
         stats = _gap_stats(sym, side)
         if not stats:
             return "   📊 التاريخ: البيانات غير متاحة"
@@ -13019,6 +13019,14 @@ def _generate_ready_chart(sym):
             cap.append(f"🧱 منطقة مقاومة الإشارة {z['low']:.2f} - {z['high']:.2f}: {state}")
         verdict = {'BUY': '🟢 حالة شراء', 'SHORT': '🔴 حالة بيع على المكشوف', 'WAIT': '🟡 انتظار'}
         cap.append(f"<b>{verdict[st['decision']]}</b>: {st['why']} (إغلاق {st['last_date']})")
+        side = st['decision']
+        if side in ('BUY', 'SHORT') and not _is_crypto(sym):
+            wk_ok, wk_text = _weekly_check(sym, side)
+            if side == 'SHORT' and not st['rejected']:
+                cap.append("👀 لسه مش مرشح: مستني رفض من المقاومة")
+            if not wk_ok:
+                cap.append(f"❌ لن يدخل حالياً: {wk_text}")
+            cap.append(_gap_text(sym, side, _rv_next_trading_day(st['last_date']), st['last_close']).strip())
     elif sig_date:
         cap.append("❔ تعذّر تحديد المنطقة والقمة")
 
