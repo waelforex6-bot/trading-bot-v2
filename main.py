@@ -6291,12 +6291,40 @@ def _ctl_get():
         _ctl_mode = v
     return _ctl_mode
 
+# ─────────── حدود يتحكم فيها المشرف من تيليجرام ───────────
+_LIMITS = {'day': ('ctl_day_limit', 3, 0, 50),      # المفتاح ، الافتراضي ، الأدنى ، الأقصى
+           'open': ('ctl_open_limit', 50, 1, 60)}
+
+def _limit_get(name):
+    key, default, lo, hi = _LIMITS[name]
+    try:
+        return min(hi, max(lo, int(_kv_get(key))))
+    except (TypeError, ValueError):
+        return default
+
+def _limit_change(name, delta):
+    key, _, lo, hi = _LIMITS[name]
+    _kv_set(key, min(hi, max(lo, _limit_get(name) + delta)))
+
+def _open_total():
+    """كل المراكز المفتوحة: شراء + بيع على المكشوف."""
+    with _trades_lock:
+        buys = sum(1 for t in open_trades.values() if (t.get('qty_remaining') or 0) > 0)
+    return buys + sum(1 for r in _m2s_load().values() if r.get('state') in ('SENDING', 'OPEN'))
+
+def _limits_rows():
+    def row(label, name, steps):
+        b = [{"text": f"{d:+d}", "callback_data": f"ctl:{name}:{d}"} for d in steps]
+        b.insert(len(b) // 2, {"text": f"{label}: {_limit_get(name)}", "callback_data": f"ctl:{name}:0"})
+        return b
+    return [row("صفقات اليوم", 'day', (-1, 1)), row("المفتوحة", 'open', (-5, -1, 1, 5))]
+
 def _ctl_keyboard():
     cur = _ctl_get()
     opts = (('NO_BUY', '⛔ إيقاف الشراء'), ('NO_SHORT', '⛔ إيقاف البيع'),
             ('NONE', '🛑 إيقاف الاثنين'), ('ALL', '✅ الاعتيادي'))
     return {"inline_keyboard": [[{"text": ("● " if k == cur else "") + t,
-                                  "callback_data": f"ctl:{k}"}] for k, t in opts]}
+                                  "callback_data": f"ctl:{k}"}] for k, t in opts] + _limits_rows()}
 
 def _ctl_handle_callback(cq, data):
     global _ctl_mode
@@ -6307,6 +6335,15 @@ def _ctl_handle_callback(cq, data):
     if mode in _CTL_NAMES:
         _ctl_mode = mode
         _kv_set(_CTL_KV, mode)
+    elif mode.split(":")[0] in _LIMITS:
+        name, delta = mode.split(":")
+        _limit_change(name, int(delta))
+        text = (f"صفقات اليوم: {_limit_get('day')} | أقصى مفتوحة: {_limit_get('open')} "
+                f"(المفتوح الآن {_open_total()})")
+        _tg_answer_callback(cq.get("id"), text)
+        if int(delta):
+            send_telegram(f"🎛️ {text}", reply_markup=_ctl_keyboard(), disable_notification=True)
+        return
     _tg_answer_callback(cq.get("id"), _CTL_NAMES[_ctl_get()])
     send_telegram(f"🎛️ <b>التحكم بالدخول:</b> {_CTL_NAMES[_ctl_get()]}\n"
                   "الإيقاف يمنع الصفقات الجديدة فقط، والمفتوحة تستمر إدارتها.",
@@ -9425,8 +9462,9 @@ def _check_watchlist_entry_locked(sym):
                 _daily_state['stage3_bounce_details'][sym]['signal_fired'] = True
         with _trades_lock:
             _open_n = sum(1 for _t in open_trades.values() if (_t.get('qty_remaining') or 0) > 0)
-        if MAX_OPEN_TRADES and MAX_OPEN_TRADES > 0 and _open_n >= MAX_OPEN_TRADES:
-            _reject_entry(sym, f"max_open_trades({_open_n}/{MAX_OPEN_TRADES})", "position_cap", price)
+        _open_n = _open_total()
+        if _open_n >= _limit_get('open'):
+            _reject_entry(sym, f"max_open_trades({_open_n}/{_limit_get('open')})", "position_cap", price)
             return
         ok_px, px_reason = _entry_price_guard(sym, sa, price)
         if not ok_px:
@@ -10392,6 +10430,8 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
     now_et = datetime.now(ET)
     if _m2s_has_open(ticker):
         return (False, "temporary: يوجد بيع مفتوح على السهم (الطريقة 2)", None)
+    if _open_total() >= _limit_get('open'):
+        return (False, f"temporary: وصل الحد الأقصى للصفقات المفتوحة ({_limit_get('open')})", None)
     _lok, _lwhy = _lineage_ok(ticker)
     if not _lok: return (False, f"no_lineage: {_lwhy}", None)
     if not is_crypto and not is_trading_day_safe(now_et.date()):
@@ -12283,8 +12323,9 @@ def _rv_m2_process(key, now_et):
         _rv_m2_finish(key, 'SKIPPED', "استبعاد الذكاء الاصطناعي (VETO)"); return
     with _trades_lock:
         _open_n = sum(1 for _t in open_trades.values() if (_t.get('qty_remaining') or 0) > 0)
-    if MAX_OPEN_TRADES and MAX_OPEN_TRADES > 0 and _open_n >= MAX_OPEN_TRADES:
-        _rv_m2_finish(key, 'SKIPPED', f"الحد الأقصى للصفقات المفتوحة ({_open_n}/{MAX_OPEN_TRADES})"); return
+    _open_n = _open_total()
+    if _open_n >= _limit_get('open'):
+        return   # يبقى PENDING لو اتقفلت صفقة خلال وقت الدخول
     if SECTOR_DIVERSIFICATION_ENABLED:
         _sec = _resolve_unified_sector(sym)
         _cap = _sector_cap(_sec)
@@ -12330,6 +12371,8 @@ def _rv_m2_process(key, now_et):
     with _entry_lock:
         if _rv_already_traded_since(sym, sig_date):
             _rv_m2_finish(key, 'SKIPPED', "دخول على السهم تم للتو (منع التكرار)"); return
+        if not _slot_take(f"B:{sym}", now_et)[0]:
+            return   # يبقى PENDING
         with _ready_vault_lock:
             rec = _ready_vault['records'].get(key)
             if not rec or rec.get('m2_state') != 'PENDING':
@@ -12366,6 +12409,7 @@ def _rv_m2_process(key, now_et):
             except Exception:
                 pass
             _rv_mark_entered(sym, sig_date.isoformat(), 'M1', ticket, entry_px)
+            _slot_release(f"B:{sym}", now_et)
             print(f"   ✅ M1 EXEC {sym} @ {entry_px:.4f} | ATR={atr:.4f} | ticket={ticket}")
             try:
                 _dlog(sym, 'EXECUTED', f"دخول الطريقة 1 (بعد شمعة خضراء) | إشارة {sig_date}", 'entry', entry_px)
@@ -12375,6 +12419,7 @@ def _rv_m2_process(key, now_et):
             except Exception: pass
             return
         _entry_method_by_ticket.pop(ticket, None)
+        _slot_release(f"B:{sym}", now_et)
         if _is_temporary_failure(msg):
             with _ready_vault_lock:
                 rec = _ready_vault['records'].get(key)
@@ -12433,6 +12478,63 @@ def _rv_buy_watch(now_et):
                           f"كسر يوم {st['last_date']} (إشارة {d}) - سيُفحص للدخول اليوم")
         except Exception as e:
             print(f"   ⚠️ buy watch {key}: {e}")
+
+# ─────────── طابور واحد للشراء والبيع بحد يومي ───────────
+DAILY_PRIORITY_UNTIL_MIN = 12   # قبلها الدخول للأعلى ترتيباً فقط، وبعدها لأي جاهز حتى لا تضيع الأماكن
+_slot_lock = threading.Lock()
+_slot_reserved = {}             # يوم -> صفقات جارية التنفيذ
+
+def _slots_used(today):
+    day = today.isoformat()
+    with _ready_vault_lock:
+        used = {f"B:{r['sym']}" for r in _ready_vault['records'].values()
+                if r.get('m2_day') == day and r.get('m2_state') in ('ENTERING', 'ENTERED')}
+    used |= {f"S:{r['sym']}" for r in _m2s_load().values()
+             if r.get('day') == day and r.get('state') in ('SENDING', 'OPEN', 'CLOSED')}
+    return used | _slot_reserved.get(day, set())
+
+def _slot_queue(today, since_open):
+    """المنتظرون من الجانبين المفعّلين، الأقوى أولاً (نفس ترتيب الخزنة)."""
+    mode, items = _ctl_get(), {}
+    if mode not in ('NO_BUY', 'NONE'):
+        with _ready_vault_lock:
+            pend = [dict(r) for r in _ready_vault['records'].values()
+                    if r.get('m2_state') == 'PENDING' and r.get('m2_day') == today.isoformat()]
+        for r in pend:
+            st = _structure(r['sym'], _parse_date(r.get('signal_bar_date')))
+            if st and st['decision'] == 'BUY' and _weekly_check(r['sym'], 'BUY')[0]:
+                items[f"B:{r['sym']}"] = _rank_full(st, 'BUY')
+    if mode not in ('NO_SHORT', 'NONE') and not IS_LIVE and since_open < M2_SHORT_ENTRY_WINDOW_MIN:
+        for key, sym, _ in _m2s_candidates(_m2s_load(), today):
+            st = _structure(sym, _parse_date(key.split('|')[1]))
+            if st and _weekly_check(sym, 'SHORT')[0]:
+                items[f"S:{sym}"] = _rank_full(st, 'SHORT')
+    return sorted(items, key=items.get, reverse=True)
+
+def _slot_take(who, now_et):
+    """(True, '') لو مسموح بالدخول الآن، ويُحجز المكان."""
+    today = now_et.date()
+    since_open = now_et.hour * 60 + now_et.minute - (9 * 60 + 30)
+    with _slot_lock:
+        used = _slots_used(today)
+        daily, max_open = _limit_get('day'), _limit_get('open')
+        day_left = daily - len(used)
+        open_left = max_open - _open_total() - len(_slot_reserved.get(today.isoformat(), ()))
+        if day_left <= 0:
+            return False, f"اكتمل الحد اليومي ({daily} صفقات)"
+        if open_left <= 0:
+            return False, f"وصل الحد الأقصى للصفقات المفتوحة ({max_open})"
+        left = min(day_left, open_left)
+        if since_open < DAILY_PRIORITY_UNTIL_MIN:
+            queue = [x for x in _slot_queue(today, since_open) if x not in used]
+            if who not in queue[:left]:
+                return False, 'فيه فرص أقوى لها الأولوية'
+        _slot_reserved.setdefault(today.isoformat(), set()).add(who)
+    return True, ''
+
+def _slot_release(who, now_et):
+    with _slot_lock:
+        _slot_reserved.get(now_et.date().isoformat(), set()).discard(who)
 
 def _rv_m2_tick():
     if not (READY_VAULT_ENABLED and M1_GREEN_ENABLED):
@@ -12902,6 +13004,7 @@ def _m2s_order_text():
             watch.append(_h(rec['sym']))
     if watch:
         out += ["", "👀 تحت المراقبة (مستني رفض من المقاومة): " + "، ".join(watch)]
+    out.append(f"🎯 الحد اليومي: أقوى {_limit_get('day')} فرص من الأوضاع المفعّلة، حسب ترتيب الخزنة | أقصى صفقات مفتوحة {_limit_get('open')}.")
     out.append("⚠️ الدخول الفعلي يتوقف أيضاً على فحوص البوت وقت الافتتاح (الفجوة، السبريد، الحدود).")
     return "\n".join(out)
 
@@ -13514,7 +13617,7 @@ def _m2s_enter(data, key, sym):
         return skip("السهم غير متاح للاقتراض")
     if _m2s_position_qty(sym) != 0 or sym in open_trades:
         return skip("يوجد مركز مفتوح على السهم")
-    if sum(1 for r in data.values() if r['state'] in ('SENDING', 'OPEN')) >= M2_SHORT_MAX_OPEN:
+    if sum(1 for r in data.values() if r['state'] in ('SENDING', 'OPEN')) >= _limit_get('open'):
         return skip("وصل الحد الأقصى لصفقات البيع")
     price = _get_latest_price(sym)
     if not price or price <= 0:
@@ -13828,7 +13931,15 @@ def _m2s_try_entry(data, key, sym, sig_close, today):
     if not wk_ok:
         data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': f'عكس الاتجاه الأسبوعي ({wk_text})'}
         return
-    _m2s_enter(data, key, sym)
+    now_et = datetime.now(ET)
+    allowed, why = _slot_take(f"S:{sym}", now_et)
+    if not allowed:
+        data[key] = {'sym': sym, 'state': 'ERROR', 'reason': why}
+        return
+    try:
+        _m2s_enter(data, key, sym)
+    finally:
+        _slot_release(f"S:{sym}", now_et)   # الصفقة المرسلة محفوظة بالفعل في السجل
     if data.get(key, {}).get('state') in ('SENDING', 'OPEN'):
         data[key].update(spread=spread, open_price=op)
 
