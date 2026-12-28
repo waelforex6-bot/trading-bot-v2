@@ -2660,6 +2660,12 @@ def start_telegram_listener():
                         )
                         continue
 
+                    # ليه SYM -> شروط الدخول بالأرقام + تاريخ القرارات
+                    m_why = re.fullmatch(r"(?:ليه|/why|why)\s+([A-Za-z][A-Za-z0-9.\-]{0,9})", txt, flags=re.IGNORECASE)
+                    if m_why:
+                        threading.Thread(target=_why_report, args=(m_why.group(1),), daemon=True).start()
+                        continue
+
                     # تقرير كامل لسهم: /report IEO
                     _parts = txt.split()
                     if len(_parts) == 2 and _parts[0].lower() == "/report":
@@ -14235,11 +14241,278 @@ def start_ready_vault():
     print(f"   🗂️ READY vault + Method2 started (retention={READY_VAULT_RETENTION_DAYS}d | M2={'ON' if M2_ENABLED else 'OFF'} | file={os.path.basename(READY_VAULT_FILE)})")
 
 
+# ==============================================================================
+# سجل الدخول الموحد + أمر "ليه SYM"  (قراءة وتسجيل فقط، لا يغيّر أي قرار تداول)
+# ==============================================================================
+_jr_lock = threading.Lock()
+
+def _jr_db():
+    conn = sqlite3.connect(DB_NAME, timeout=10)
+    conn.execute("""CREATE TABLE IF NOT EXISTS entry_journal(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, sym TEXT, signal TEXT, method TEXT,
+        first_ts TEXT, last_ts TEXT, n INTEGER, shape TEXT, first_text TEXT, last_text TEXT, numbers TEXT)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS ix_jr ON entry_journal(sym, signal, method)")
+    return conn
+
+def _jr_log(sym, signal, method, text, numbers=None):
+    """صف جديد عند تغيّر السبب؛ تكرار نفس السبب (بأرقام مختلفة) يحدّث آخر وقت وآخر أرقام."""
+    try:
+        sym, signal, text = str(sym).upper(), str(signal or ''), str(text)[:500]
+        shape = re.sub(r"[0-9]+(\.[0-9]+)?", "#", text)
+        now = datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S")
+        with _jr_lock:
+            conn = _jr_db()
+            try:
+                row = conn.execute("SELECT id, shape FROM entry_journal WHERE sym=? AND signal=? AND method=? "
+                                   "ORDER BY id DESC LIMIT 1", (sym, signal, method)).fetchone()
+                if row and row[1] == shape:
+                    conn.execute("UPDATE entry_journal SET last_ts=?, n=n+1, last_text=? WHERE id=?", (now, text, row[0]))
+                else:
+                    conn.execute("INSERT INTO entry_journal(sym,signal,method,first_ts,last_ts,n,shape,first_text,last_text,numbers) "
+                                 "VALUES(?,?,?,?,?,1,?,?,?,?)",
+                                 (sym, signal, method, now, now, shape, text, text, numbers() if numbers else ''))
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as e:
+        print(f"   ⚠️ entry journal: {e}")
+
+def _jr_cached_numbers(sym, signal):
+    """أرقام المنطقة والقمة من الكاش فقط (بدون طلب شبكة داخل مسار التداول)."""
+    try:
+        c, d = _structure_cache.get(sym), _parse_date(signal)
+        if not c or d is None:
+            return ''
+        df = c[1]
+        df = df[df['d'] <= last_completed_trading_date()]
+        st = _structure_eval(df, d, _is_crypto(sym))
+        if not st or not st['zone']:
+            return ''
+        return (f"إغلاق {st['last_close']:.2f} ({st['last_date']}) | مقاومة {st['zone']['low']:.2f}-{st['zone']['high']:.2f}"
+                f" | قمة سابقة {st['prev_high']:.2f}")
+    except Exception:
+        return ''
+
+def _jr_vault_text(r):
+    sc = float(r.get('signal_close') or 0)
+    status, state, why = r.get('status'), r.get('m2_state'), r.get('m2_reason') or ''
+    if r.get('entry_method') or state == 'ENTERED':
+        return f"دخل الصفقة @ {float(r.get('entry_price') or 0):.2f}"
+    if state == 'PENDING':
+        return f"مجدول ليوم {r.get('m2_day')}" + (f" | مستني: {why}" if why else "")
+    if state == 'ENTERING':
+        return "أمر الشراء قيد التنفيذ"
+    if state in ('SKIPPED', 'MISSED'):
+        return f"لم يدخل ({'فات الموعد' if state == 'MISSED' else 'مرفوض'}): {why}"
+    if status == 'RED_ALERTED':
+        return f"الشمعة التالية قفلت {float(r.get('next_bar_close') or 0):.2f} تحت إغلاق الإشارة {sc:.2f}"
+    if status == 'WATCHING':
+        return f"مستني الشمعة التالية تقفل فوق إغلاق الإشارة {sc:.2f}"
+    if status == 'EXPIRED':
+        return "انتهت مدة المراقبة"
+    return f"غير مجدول: الشمعة التالية {float(r.get('next_bar_close') or 0):.2f} مقابل الإشارة {sc:.2f}"
+
+def _jr_install():
+    """يلف دوال الحفظ والرفض الموجودة: كل تغيير حالة يتسجل بعد تنفيذ الدالة الأصلية."""
+    g = globals()
+    def after(name, hook):
+        orig = g[name]
+        def wrapper(*a, **k):
+            out = orig(*a, **k)
+            try: hook(*a, **k)
+            except Exception as e: print(f"   ⚠️ journal {name}: {e}")
+            return out
+        g[name] = wrapper
+
+    seen = {}
+    def vault(*_):
+        with _ready_vault_lock:
+            recs = [dict(r) for r in _ready_vault['records'].values()]
+        for r in recs:
+            sym, sig, text = r['sym'], r['signal_bar_date'], _jr_vault_text(r)
+            if seen.get((sym, sig)) != text:
+                seen[(sym, sig)] = text
+                _jr_log(sym, sig, 'شراء', text, lambda: _jr_cached_numbers(sym, sig))
+
+    def short(data, *_):
+        names = {'SKIPPED': 'لم يدخل', 'ERROR': 'مستني/إعادة محاولة', 'GAP_WAIT': 'مستني إغلاق شمعة الفجوة',
+                 'PENDING': 'مستني الافتتاح', 'SENDING': 'الأمر قيد التأكيد', 'OPEN': 'دخل بيع',
+                 'CLOSED': 'أُغلقت', 'FAILED': 'فشل الأمر', 'ROLLED': 'الإشارة انتقلت'}
+        for key, r in list(data.items()):
+            sig = (key.split('|') + [''])[1]
+            text = f"{names.get(r['state'], r['state'])}: {r.get('reason') or ''} {r.get('error') or ''}".strip()
+            if seen.get((key, 'S')) != text:
+                seen[(key, 'S')] = text
+                _jr_log(r['sym'], sig, 'بيع', text, lambda: _jr_cached_numbers(r['sym'], sig))
+
+    def stage1(sym, reason, *_):
+        if not str(reason).startswith('already_in') and reason not in _PERMANENT_SKIP_REASONS:
+            _jr_log(sym, '', 'فحص 1', reason)
+
+    after('_rv_save', vault)
+    after('_m2s_save', short)
+    after('_record_stage1_skipped', stage1)
+    after('_mark_stage1_failed', lambda sym, reason="fetch_failed": _jr_log(sym, '', 'فحص 1', f"فشل جلب/حساب البيانات: {reason}"))
+    after('_record_stage2_rejected', lambda sym, reason: _jr_log(sym, '', 'فحص 2', reason))
+    after('_record_stage3_removed', lambda sym, reason, added_at=None: _jr_log(sym, '', 'المراقبة', f"خرج من قائمة المراقبة: {reason}"))
+    after('_record_stage4_rejected', lambda sym, reason, stage=None, price=None: _jr_log(sym, '', 'التنفيذ', f"{stage}: {reason}"))
+
+def _jr_mark(ok):
+    return '❔' if ok is None else ('✅' if ok else '❌')
+
+def _jr_broke_then_failed(sym, sig_date, zone):
+    """True لو أغلق فوق المنطقة ثم أغلق تحت أسفلها: شرط الثبات لن يتحقق على هذه الإشارة."""
+    c = _structure_cache.get(sym)
+    if not c:
+        return False
+    df = c[1]
+    df = df[(df['d'] >= sig_date) & (df['d'] <= last_completed_trading_date())]
+    broke = False
+    for x in df['close'].tolist():
+        if broke and x < zone['low']:
+            return True
+        broke = broke or x > zone['high']
+    return False
+
+def _jr_buy_lines(r, st, now_et):
+    sym, sc = r['sym'], float(r['signal_close'])
+    state = r.get('m2_state')
+    z, last, ph = st['zone'], st['last_close'], st['prev_high']
+    out = ["<b>شروط الشراء</b>"]
+    nbc = r.get('next_bar_close')
+    if nbc:
+        out.append(f"{_jr_mark(float(nbc) > sc)} الشمعة التالية: {float(nbc):.2f} (المطلوب فوق {sc:.2f})")
+    else:
+        out.append(f"⏳ الشمعة التالية لم تُقيَّم (المطلوب إغلاق فوق {sc:.2f})")
+    wk = _weekly_check(sym, 'BUY')[0]
+    if z:
+        out.append(f"{_jr_mark(st['flipped'])} الثبات فوق المقاومة: الإغلاق {last:.2f} / سقف المنطقة {z['high']:.2f}")
+    else:
+        out.append("❌ لا توجد منطقة مقاومة واضحة")
+    out.append(f"{_jr_mark(st['broke_high'])} كسر القمة السابقة: {last:.2f} / {ph:.2f}")
+    out.append(f"{_jr_mark(wk)} الأسبوعي صاعد")
+
+    if state == 'PENDING':
+        price = _get_latest_price(sym)
+        op = _m2s_today_open(sym, now_et.date()) if _is_regular_market_open(now_et) else None
+        if str(r.get('m2_day')) != now_et.date().isoformat():
+            out.append(f"⏳ يوم الدخول: {r.get('m2_day')}")
+        elif not op or not price:
+            out.append("⏳ السوق مغلق أو سعر/افتتاح اليوم غير متاح")
+        else:
+            mins = now_et.hour * 60 + now_et.minute - 570
+            out.append(f"{_jr_mark(mins >= M2_ENTRY_DELAY_MIN and not _dip_deadline_passed(now_et))} وقت الدخول (من الدقيقة {M2_ENTRY_DELAY_MIN} حتى 15:55 نيويورك)")
+            out.append(f"{_jr_mark(price > op)} شمعة اليوم صاعدة: السعر {price:.2f} / الافتتاح {op:.2f}")
+            gate, sp, _w = _check_pre_entry_spread(sym, ref_price=price)
+            out.append(f"{_jr_mark(gate != 'WAIT')} السبريد: {'غير متاح' if sp is None else f'{sp:.3f}%'}")
+
+    blocks = []
+    if _ctl_get() in ('NO_BUY', 'NONE'): blocks.append("الشراء متوقف من زر التحكم")
+    if is_blacklisted(sym): blocks.append("في القائمة السوداء اليوم")
+    with _state_lock:
+        if sym in (_daily_state.get('user_rejected') or {}): blocks.append("مرفوض يدوياً")
+        ai = (_daily_state.get('ai_plan') or {}).get(sym) or {}
+    if ai.get('decision') == 'VETO' and not ai.get('user_override'): blocks.append("VETO من الذكاء الاصطناعي")
+    ok_slot, why_slot = _slot_peek(now_et)
+    if not ok_slot: blocks.append(why_slot)
+    sec = _resolve_unified_sector(sym)
+    if SECTOR_DIVERSIFICATION_ENABLED:
+        if _sector_cap(sec) > 0 and _open_sector_counts().get(sec, 0) >= _sector_cap(sec): blocks.append(f"سقف القطاع {sec}")
+        elif _correlation_block(sym): blocks.append(_correlation_block(sym))
+    out += [f"⛔ {_h(b)}" for b in blocks]
+
+    out.append("<b>المنتظر:</b>")
+    if r.get('entry_method'):
+        out.append("دخل بالفعل.")
+    elif time.time() > float(r.get('expires_at') or 0):
+        out.append("مدة المراقبة انتهت؛ محتاج إشارة جديدة.")
+    elif state == 'PENDING':
+        out.append("تحقق كل العلامات ❌ أعلاه في يوم الدخول. لو المقاومة/القمة/الأسبوعي ما تحققوش وقت الفحص، يتسجل مرفوض.")
+    elif r.get('status') == 'WATCHING' and not nbc:
+        out.append(f"إغلاق الشمعة التالية فوق {sc:.2f}.")
+    elif not _rv_can_rearm(r):
+        out.append(f"لا إعادة تفعيل لهذه الإشارة. السبب: {_h(r.get('m2_reason') or state or '')}")
+    elif z and _jr_broke_then_failed(sym, _parse_date(r['signal_bar_date']), z):
+        out.append(f"كسر فاشل (رجع تحت {z['low']:.2f}): شرط الثبات لن يتحقق على هذه الإشارة.")
+    elif st['decision'] != 'BUY':
+        need = max(ph, z['high']) if z else None
+        out.append(f"إغلاق يومي فوق {need:.2f} (المقاومة والقمة معاً) مع أسبوعي صاعد، ثم الدخول في الجلسة التالية بشروطها."
+                   if need else "ظهور منطقة مقاومة واضحة وكسرها.")
+    elif not st['buy_fresh']:
+        out.append("الكسر متحقق من قبل آخر شمعة، والبوت لا يطارد كسراً قديماً.")
+    else:
+        out.append("الكسر جديد؛ يتجدول في جلسة اليوم التالي للشمعة لو الأسبوعي صاعد.")
+    return out
+
+def _jr_short_lines(r, st):
+    z = st['zone']
+    out = ["<b>شروط البيع</b>"]
+    if IS_LIVE or not M2_SHORT_ENABLED:
+        return out + ["⛔ البيع مقفل"]
+    if not z:
+        return out + ["❌ لا توجد منطقة مقاومة واضحة"]
+    wk = _weekly_check(r['sym'], 'SHORT')[0]
+    out += [f"{_jr_mark(not st['broke_zone'])} لم يغلق فوق المقاومة {z['high']:.2f} منذ الإشارة",
+            f"{_jr_mark(not st['broke_high'])} تحت القمة السابقة {st['prev_high']:.2f}",
+            f"{_jr_mark(st['rejected'])} رفض في آخر شمعة: لمس {z['low']:.2f} بذيل علوي وقفل تحتها (الإغلاق {st['last_close']:.2f})",
+            f"{_jr_mark(wk)} الأسبوعي هابط"]
+    if st['broke_zone'] or st['broke_high']:
+        out.append("<b>المنتظر:</b> لا بيع ما دامت الشروط المكسورة أعلاه.")
+    elif not (st['rejected'] and wk):
+        out.append("<b>المنتظر:</b> شمعة رفض من المقاومة مع أسبوعي هابط.")
+    else:
+        out.append(f"<b>المنتظر:</b> في أول {M2_SHORT_ENTRY_WINDOW_MIN} دقيقة من الجلسة التالية: فجوة هبوط لا تزيد عن "
+                   f"{M2_SHORT_MAX_GAP_DOWN_PCT}%، وسعر تحت الافتتاح مستمر في الهبوط، وسبريد مقبول.")
+    return out
+
+def _why_report(sym):
+    try:
+        sym = sym.strip().upper()
+        now_et = datetime.now(ET)
+        out = [f"🔍 <b>ليه {_h(sym)}؟</b> ({now_et:%Y-%m-%d %H:%M} نيويورك)"]
+        recs = [r for r in _rv_sorted_records() if r['sym'] == sym][:2]
+        if not recs:
+            out.append("مفيش إشارة مسجلة له في الخزنة؛ شوف تاريخ الفحص تحت.")
+        for r in recs:
+            out.append(f"\n<b>إشارة {r['signal_bar_date']}</b> @ {float(r['signal_close']):.2f}\nالحالة: {_h(_jr_vault_text(r))}")
+            if _is_crypto(sym):
+                continue
+            st = _structure(sym, _parse_date(r['signal_bar_date']))
+            if not st:
+                out.append("❔ البيانات اليومية ناقصة، لا يمكن فحص الشروط الآن.")
+                continue
+            out.append(f"الأرقام من شمعة {st['last_date']}")
+            out += _jr_buy_lines(r, st, now_et)
+            out += _jr_short_lines(r, st)
+        with _jr_lock:
+            conn = _jr_db()
+            try:
+                rows = conn.execute("SELECT first_ts,last_ts,n,method,signal,first_text,last_text,numbers FROM entry_journal "
+                                    "WHERE sym=? ORDER BY last_ts DESC, id DESC LIMIT 15", (sym,)).fetchall()
+            finally:
+                conn.close()
+        out.append("\n📜 <b>التاريخ</b> (الأقدم أولاً، توقيت نيويورك)")
+        for first, last, n, method, sig, t1, t2, nums in reversed(rows):
+            line = f"• {first[5:16]} | {method} {sig}: {_h(t1)}"
+            if n > 1:
+                line += f"\n   تكرر {n} مرة حتى {last[5:16]}؛ آخرها: {_h(t2)}"
+            if nums:
+                line += f"\n   {_h(nums)}"
+            out.append(line)
+        if not rows:
+            out.append("لا يوجد أي سجل منذ تشغيل السجل الجديد.")
+        out.append("\nℹ️ الأخبار والأساسيات والكاش تُفحص وقت التنفيذ، ونتيجتها تظهر في التاريخ.")
+        _send_long_telegram(out)
+    except Exception as e:
+        print(f"   ⚠️ why {sym}: {e}")
+        send_telegram(f"⚠️ تعذّر تقرير {_h(sym)}: {_h(e)}")
+
 def main():
     print("=" * 50)
     print(f"🚀 بدأ v019.29-dip-entry {MODE_TAG}")
     print("=" * 50)
     init_db()
+    _jr_install()
     _load_prev_cycle_from_db()
     _load_daily_state()
     sync_open_trades_from_alpaca()
