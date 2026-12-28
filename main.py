@@ -6185,6 +6185,40 @@ def _lv_zones_from_df(df, is_crypto):
 # ─────────── هيكل السعر: القمة السابقة + كسر منطقة المقاومة ───────────
 _structure_cache = {}
 
+M2_BREAKDOWN_ENABLED = True       # بيع أيضاً عند كسر الدعم وتحوله لمقاومة
+_breakdown_cache = {}
+
+def _support_breakdown(before, since, is_crypto):
+    """كسر الدعم: إغلاق تحت منطقة الدعم (محسوبة مما قبل شمعة الكسر، بنفس طريقة الشارت).
+    تظل سارية طالما لم يغلق فوق المنطقة، والدخول فقط لو آخر إغلاق تحتها. None = لا يوجد كسر."""
+    key = (is_crypto, len(before), str(before['d'].iloc[-1]), str(since['d'].iloc[-1]),
+           tuple(before['close'].tail(3)), tuple(since['close']))
+    if key in _breakdown_cache:
+        return _breakdown_cache[key]
+    df = pd.concat([before, since], ignore_index=True)
+    found = None
+    for i in range(len(before), len(df)):
+        close = float(df['close'].iloc[i])
+        if found:
+            if close > found['high']:     # رجع فوق المنطقة = الكسر فشل
+                found = None
+            else:
+                continue
+        past = df.iloc[:i]
+        prev_c = float(past['close'].iloc[-1])
+        under = [z for z in _lv_zones_from_df(past, is_crypto) if z['high'] < prev_c]
+        near = max(under, key=lambda z: z['high']) if under else None
+        _, sup, _ = _chart_zones(past.tail(CHART_BARS), prev_c,
+                                 (near['low'], near['high']) if near else None)
+        if sup and close < sup[0]:
+            found = {'low': float(sup[0]), 'high': float(sup[1]), 'date': df['d'].iloc[i]}
+    if found and float(df['close'].iloc[-1]) >= found['low']:
+        found = None                      # آخر إغلاق ليس تحت المنطقة
+    if len(_breakdown_cache) > 500:
+        _breakdown_cache.clear()
+    _breakdown_cache[key] = found
+    return found
+
 def _structure_eval(df, sig_date, is_crypto):
     """df: شموع مكتملة فقط وبها العمود d. المنطقة والقمة تُحسبان مما قبل شمعة الإشارة فقط."""
     before = df[df['d'] < sig_date].reset_index(drop=True)
@@ -6222,6 +6256,13 @@ def _structure_eval(df, sig_date, is_crypto):
         decision, why = 'WAIT', 'كسر فاشل: رجع داخل المنطقة أو تحتها'
     else:
         decision, why = 'WAIT', 'كسر القمة لكن لم يغلق فوق منطقة المقاومة'
+    breakdown = None
+    if M2_BREAKDOWN_ENABLED and decision != 'BUY':
+        breakdown = _support_breakdown(before, since, is_crypto)
+        if breakdown:
+            decision = 'SHORT'
+            why = (f"كسر الدعم {breakdown['low']:.2f} - {breakdown['high']:.2f} "
+                   f"وأصبح مقاومة (إغلاق تحته)")
     # ذيول الرفض وطول الجسم (نسبة % من سعر الافتتاح) - للترتيب فقط، لا تغيّر قرار الدخول
     sig, cur = since.iloc[0], since.iloc[-1]
     so, sh, sc = float(sig['open']), float(sig['high']), float(sig['close'])
@@ -6248,7 +6289,8 @@ def _structure_eval(df, sig_date, is_crypto):
     return {'buy_fresh': decision == 'BUY' and not was_buy, 'prev_close': prev_close,
             'last_open': co, 'dist_short_pct': dist_short, 'dist_buy_pct': dist_buy,
             'red_body_pct': abs(cc - co) / co * 100.0 if co > 0 and cc < co else 0.0,
-            'rejected': rejected,
+            'rejected': rejected, 'breakdown': breakdown,
+            'short_ok': bool(rejected or breakdown),   # رفض من المقاومة أو كسر دعم
             'green_body_pct': abs(cc - co) / co * 100.0 if co > 0 and cc > co else 0.0,
             'body_pct': body, 'upper_wick_pct': upper_wick, 'lower_wick_pct': lower_wick,
             'zone': zone, 'prev_high': prev_high, 'broke_high': broke_high,
@@ -12731,6 +12773,8 @@ def _rv_edit_text(message_id, text, kb):
 # ─────────── الترتيب بعدد الشروط المستوفاة ───────────
 def _score(st, side):
     """(مستوفي بالكامل، نسبة الشروط، قوة المنطقة، اللمسات): الأكبر أولاً."""
+    if side == 'SHORT' and st and st.get('breakdown'):
+        return (1, 1.0, 1, 1)
     if not st or not st['zone']:
         return (0, 0.0, 0, 0)
     conds = ((st['broke_zone'], st['flipped'], st['broke_high']) if side == 'BUY'
@@ -12758,6 +12802,8 @@ def _rank_full(st, side):
     return base[:2] + (_signal_points(st, side),)
 
 def _wick_text(st, side):
+    if side == 'SHORT' and st and st.get('breakdown'):
+        return f" | كسر دعم {st['breakdown']['low']:.2f} يوم {st['breakdown']['date']}"
     if not st or not st['zone']:
         return ""
     short = side == 'SHORT'
@@ -12962,7 +13008,7 @@ def _record_score(r):
         if not (due and st):
             continue
         trend = _weekly_cache.get((r['sym'], datetime.now(ET).date()))   # من غير اتصال بالشبكة
-        eligible = (st['decision'] == side and (side == 'BUY' or st['rejected'])
+        eligible = (st['decision'] == side and (side == 'BUY' or st['short_ok'])
                     and trend in (None, 'UP' if side == 'BUY' else 'DOWN'))
         scores.append((int(eligible),) + _rank_full(st, side))
     return max(scores, default=none)
@@ -13009,9 +13055,9 @@ def _m2s_order_text():
         st = _structure(sym, _parse_date(parts[1]), need_date=_parse_date(parts[-1]))
         if mode in ('NO_SHORT', 'NONE'):
             no.append((_score(st, 'SHORT'), f"<b>{_h(sym)}</b> | ⛔ البيع متوقف"))
-        elif st and st['decision'] == 'SHORT' and st['rejected'] and not _weekly_check(sym, 'SHORT')[0]:
+        elif st and st['decision'] == 'SHORT' and st['short_ok'] and not _weekly_check(sym, 'SHORT')[0]:
             no.append((_score(st, 'SHORT'), f"<b>{_h(sym)}</b> | ❌ {_weekly_check(sym, 'SHORT')[1]}"))
-        elif st and st['decision'] == 'SHORT' and st['rejected']:
+        elif st and st['decision'] == 'SHORT' and st['short_ok']:
             ok.append(f"<b>{_h(sym)}</b> | شروط {_score_label(st, 'SHORT')}{_wick_text(st, 'SHORT')} ✅\n{_gap_text(sym, 'SHORT', day, sig_close)}")
         else:
             no.append((_score(st, 'SHORT'),
@@ -13024,7 +13070,7 @@ def _m2s_order_text():
         if d is None or _is_crypto(rec['sym']):
             continue
         st = _structure(rec['sym'], d)
-        if st and st['decision'] == 'SHORT' and not st['rejected']:
+        if st and st['decision'] == 'SHORT' and not st['short_ok']:
             watch.append(_h(rec['sym']))
     if watch:
         out += ["", "👀 تحت المراقبة (مستني رفض من المقاومة): " + "، ".join(watch)]
@@ -13210,6 +13256,10 @@ def _generate_ready_chart(sym):
         cap.append("🟡 لا توجد شمعة إشارة موثقة ضمن الشارت")
 
     st = _structure(sym, sig_date) if sig_date else None
+    if st and st.get('breakdown'):
+        b = st['breakdown']
+        band(b['low'], b['high'], "BROKEN SUPPORT", '#f97316')
+        cap.append(f"🟧 دعم مكسور أصبح مقاومة: {b['low']:.2f} - {b['high']:.2f} (كُسر {b['date']})")
     if st:
         ph, z = st['prev_high'], st['zone']
         if not (res and res[0] <= ph <= res[1]):     # داخل المقاومة = مكرر
@@ -13224,7 +13274,7 @@ def _generate_ready_chart(sym):
         side = st['decision']
         if side in ('BUY', 'SHORT') and not _is_crypto(sym):
             wk_ok, wk_text = _weekly_check(sym, side)
-            if side == 'SHORT' and not st['rejected']:
+            if side == 'SHORT' and not st['short_ok']:
                 cap.append("👀 لسه مش مرشح: مستني رفض من المقاومة")
             if not wk_ok:
                 cap.append(f"❌ لن يدخل حالياً: {wk_text}")
@@ -13946,8 +13996,12 @@ def _m2s_try_entry(data, key, sym, sig_close, today):
         data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': st['why']}
         _m2s_msg(f"{sym}: لم يدخل ({st['why']})")
         return
-    if not st['rejected'] or _rv_next_trading_day(st['last_date']) != today:
-        data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': 'لا يوجد رفض من المقاومة في آخر شمعة'}
+    if not st['short_ok'] or _rv_next_trading_day(st['last_date']) != today:
+        data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': 'لا يوجد رفض من المقاومة ولا كسر دعم'}
+        return
+    brk = st['breakdown']
+    if brk and not st['rejected'] and price >= brk['low']:   # رجع داخل الدعم المكسور: ننتظر
+        data[key] = {'sym': sym, 'state': 'ERROR', 'reason': f"السعر رجع فوق {brk['low']:.2f}"}
         return
     wk_ok, wk_text = _weekly_check(sym, 'SHORT')
     if wk_ok is None:
@@ -14035,7 +14089,7 @@ def _m2s_candidates(data, today):
         if d is None or _is_crypto(sym):
             continue
         st = _m2s_watch_state(sym, d, today)
-        if not st or st['decision'] != 'SHORT' or not st['rejected'] \
+        if not st or st['decision'] != 'SHORT' or not st['short_ok'] \
                 or _rv_next_trading_day(st['last_date']) != today:
             continue
         key = f"{sym}|{rec.get('signal_bar_date')}|{st['last_date'].isoformat()}"
@@ -14167,7 +14221,7 @@ def _m2s_details_report():
                 text = "❔ البيانات غير مكتملة"
             elif st['decision'] != 'SHORT':
                 text = f"❌ لن يباع: {st['why']}"
-            elif not st['rejected']:
+            elif not st['short_ok']:
                 text = "👀 تحت المراقبة: آخر شمعة ما فيهاش رفض من المقاومة"
             elif _rv_next_trading_day(st['last_date']) >= today:
                 text = "⏳ فيه رفض، ينتظر الافتتاح"
@@ -14455,6 +14509,11 @@ def _jr_short_lines(r, st):
     out = ["<b>شروط البيع</b>"]
     if IS_LIVE or not M2_SHORT_ENABLED:
         return out + ["⛔ البيع مقفل"]
+    brk = st.get('breakdown')
+    if brk:
+        wk = _weekly_check(r['sym'], 'SHORT')[0]
+        return out + [f"✅ كسر الدعم {brk['low']:.2f} - {brk['high']:.2f} يوم {brk['date']} "
+                      f"(الإغلاق {st['last_close']:.2f})", f"{_jr_mark(wk)} الأسبوعي هابط"]
     if not z:
         return out + ["❌ لا توجد منطقة مقاومة واضحة"]
     wk = _weekly_check(r['sym'], 'SHORT')[0]
