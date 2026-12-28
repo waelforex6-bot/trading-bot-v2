@@ -11940,6 +11940,7 @@ READY_VAULT_RETENTION_DAYS = 7          # مدة المراقبة (تتجدد ع
 READY_VAULT_POLL_SEC = 30               # كل كم ثانية: التقاط إشارات READY + محاولة الدخول بالطريقة 2
 READY_VAULT_CHECK_SEC = 600             # كل كم ثانية نفحص الشمعة التالية لكل إشارة قيد المراقبة
 M1_GREEN_ENABLED = True                 # الطريقة 1: شمعة تالية خضراء => دخول في الشمعة اللي بعدها
+M1_WAIT_NEXT_CANDLE = False             # False = لا ننتظر الشمعة التالية للإشارة: الشراء يتقرر من آخر شمعة مكتملة (بداية من شمعة الإشارة)
 M2_ENABLED = False                      # الطريقة 2 معطّلة
 GAP_FLAT_PCT = 0.1                      # فرق الافتتاح عن إغلاق الإشارة حتى ±0.1% = بدون فجوة
 M2_ENTRY_DELAY_MIN = 5                  # ننتظر كم دقيقة بعد افتتاح جلسة الشمعة 3 قبل الشراء
@@ -12206,10 +12207,10 @@ def _rv_evaluate(key):
         if rec.get('entry_method') or _rv_already_traded_since(sym, sig_date):
             rec['m2_state'] = 'SKIPPED'
             rec['m2_reason'] = 'البوت دخلها بالفعل'
-        elif is_green and _rv_gap_type(nb_open, sc) == 'DOWN':
+        elif M1_WAIT_NEXT_CANDLE and is_green and _rv_gap_type(nb_open, sc) == 'DOWN':
             rec['m2_state'] = 'SKIPPED'
             rec['m2_reason'] = 'الشمعة التالية فتحت بفجوة هبوط'
-        elif is_green and M1_GREEN_ENABLED and not is_crypto:
+        elif M1_WAIT_NEXT_CANDLE and is_green and M1_GREEN_ENABLED and not is_crypto:
             m1d = _rv_next_trading_day(nb_date)
             rec['m2_state'] = 'PENDING'
             rec['pending_method'] = 'M1'
@@ -12406,7 +12407,7 @@ def _rv_m2_process(key, now_et):
         ticket = generate_trade_id(sym)
         sc = float(r['signal_close']); nbc = float(r.get('next_bar_close') or 0)
         _entry_method_by_ticket[ticket] = (
-            'M1', f"شمعة الإشارة {sig_date} @ {sc:.4f} ثم شمعة خضراء {r.get('next_bar_date')} @ {nbc:.4f}")
+            'M1', f"شمعة الإشارة {sig_date} @ {sc:.4f} | شمعة تحقق الشراء {r.get('next_bar_date')} @ {nbc:.4f}")
         tp_price = round(price + max(TP_ATR_MULT * atr, price * 0.005), 4)
         _entry_ctx.bypass_lineage = True
         try:
@@ -12435,7 +12436,7 @@ def _rv_m2_process(key, now_et):
             _slot_release(f"B:{sym}", now_et)
             print(f"   ✅ M1 EXEC {sym} @ {entry_px:.4f} | ATR={atr:.4f} | ticket={ticket}")
             try:
-                _dlog(sym, 'EXECUTED', f"دخول الطريقة 1 (بعد شمعة خضراء) | إشارة {sig_date}", 'entry', entry_px)
+                _dlog(sym, 'EXECUTED', f"دخول الطريقة 1 | إشارة {sig_date}", 'entry', entry_px)
             except Exception:
                 pass
             try: _remove_from_all_pipelines(sym, "executed_m2")
@@ -14109,6 +14110,8 @@ def _buy_reason(r):
     state, status = r.get('m2_state'), r.get('status')
     if r.get('entry_method') or state == 'ENTERED':
         return "✅ دخلنا"
+    if not M1_WAIT_NEXT_CANDLE and state in (None, 'NOT_APPLICABLE'):
+        return "👀 تحت المراقبة: مستني إغلاق يومي يكسر المقاومة والقمة معاً مع أسبوعي صاعد"
     if status == 'WATCHING':
         return ("⏳ مستني الشمعة اللي بعد الإشارة تقفل؛ لو خضرا يتجدول للجلسة التالية "
                 f"(إغلاق الإشارة {float(r.get('signal_close') or 0):.2f})")
@@ -14304,6 +14307,8 @@ def _jr_vault_text(r):
         return "أمر الشراء قيد التنفيذ"
     if state in ('SKIPPED', 'MISSED'):
         return f"لم يدخل ({'فات الموعد' if state == 'MISSED' else 'مرفوض'}): {why}"
+    if not M1_WAIT_NEXT_CANDLE and state in (None, 'NOT_APPLICABLE') and status != 'EXPIRED':
+        return "تحت المراقبة: مستني تحقق شرط الشراء"
     if status == 'RED_ALERTED':
         return f"الشمعة التالية قفلت {float(r.get('next_bar_close') or 0):.2f} تحت إغلاق الإشارة {sc:.2f}"
     if status == 'WATCHING':
@@ -14380,10 +14385,11 @@ def _jr_buy_lines(r, st, now_et):
     z, last, ph = st['zone'], st['last_close'], st['prev_high']
     out = ["<b>شروط الشراء</b>"]
     nbc = r.get('next_bar_close')
-    if nbc:
-        out.append(f"{_jr_mark(float(nbc) > sc)} الشمعة التالية: {float(nbc):.2f} (المطلوب فوق {sc:.2f})")
-    else:
-        out.append(f"⏳ الشمعة التالية لم تُقيَّم (المطلوب إغلاق فوق {sc:.2f})")
+    if M1_WAIT_NEXT_CANDLE:
+        if nbc:
+            out.append(f"{_jr_mark(float(nbc) > sc)} الشمعة التالية: {float(nbc):.2f} (المطلوب فوق {sc:.2f})")
+        else:
+            out.append(f"⏳ الشمعة التالية لم تُقيَّم (المطلوب إغلاق فوق {sc:.2f})")
     wk = _weekly_check(sym, 'BUY')[0]
     if z:
         out.append(f"{_jr_mark(st['flipped'])} الثبات فوق المقاومة: الإغلاق {last:.2f} / سقف المنطقة {z['high']:.2f}")
@@ -14428,7 +14434,7 @@ def _jr_buy_lines(r, st, now_et):
         out.append("مدة المراقبة انتهت؛ محتاج إشارة جديدة.")
     elif state == 'PENDING':
         out.append("تحقق كل العلامات ❌ أعلاه في يوم الدخول. لو المقاومة/القمة/الأسبوعي ما تحققوش وقت الفحص، يتسجل مرفوض.")
-    elif r.get('status') == 'WATCHING' and not nbc:
+    elif M1_WAIT_NEXT_CANDLE and r.get('status') == 'WATCHING' and not nbc:
         out.append(f"إغلاق الشمعة التالية فوق {sc:.2f}.")
     elif not _rv_can_rearm(r):
         out.append(f"لا إعادة تفعيل لهذه الإشارة. السبب: {_h(r.get('m2_reason') or state or '')}")
