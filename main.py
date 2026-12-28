@@ -1977,7 +1977,7 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
         {"text": "📄 CSV الخزنة", "callback_data": "rvault:csv"},
     ])
     rows.append([{"text": "📊 عداد الشموع", "callback_data": "rvault:stats"}])
-    rows.append([{"text": "📋 تفاصيل صفقات البيع", "callback_data": "rvault:m2"}])
+    rows.append([{"text": "📋 ليه ما دخلش؟ (شراء وبيع)", "callback_data": "rvault:m2"}])
     rows.append([{"text": f"🎛️ التحكم: {_CTL_NAMES[_ctl_get()]}", "callback_data": "ctl:menu"}])
     rows.append([
         {"text": "🏦 كشف Alpaca الرسمي (5)", "callback_data": "alpaca_stmt"},
@@ -12276,6 +12276,15 @@ def _rv_m2_finish(key, state, reason, notify=True):
         except Exception:
             pass
 
+def _rv_wait(key, reason):
+    """يسجل لماذا لم يُنفذ الشراء بعد (يبقى PENDING)."""
+    with _ready_vault_lock:
+        rec = _ready_vault['records'].get(key)
+        if not rec or rec.get('m2_state') != 'PENDING' or rec.get('m2_reason') == reason:
+            return
+        rec['m2_reason'] = reason
+    _rv_save()
+
 def _rv_m2_process(key, now_et):
     with _ready_vault_lock:
         r = dict(_ready_vault['records'].get(key) or {})
@@ -12290,6 +12299,7 @@ def _rv_m2_process(key, now_et):
         return
     op = _rv_next_open(r)
     if not op:
+        _rv_wait(key, "بيانات افتتاح شمعة الكسر غير متاحة")
         return   # لا شراء قبل التأكد من عدم وجود فجوة هبوط
     if _rv_gap_type(op, float(r.get('gap_ref') or r['signal_close'])) == 'DOWN':
         _rv_m2_finish(key, 'SKIPPED', "الشمعة التالية فتحت بفجوة هبوط"); return
@@ -12325,6 +12335,7 @@ def _rv_m2_process(key, now_et):
         _open_n = sum(1 for _t in open_trades.values() if (_t.get('qty_remaining') or 0) > 0)
     _open_n = _open_total()
     if _open_n >= _limit_get('open'):
+        _rv_wait(key, "وصل الحد الأقصى للصفقات المفتوحة")
         return   # يبقى PENDING لو اتقفلت صفقة خلال وقت الدخول
     if SECTOR_DIVERSIFICATION_ENABLED:
         _sec = _resolve_unified_sector(sym)
@@ -12336,20 +12347,24 @@ def _rv_m2_process(key, now_et):
 
     st = _structure(sym, sig_date, need_date=_parse_date(r.get('next_bar_date')))
     if st is None:
+        _rv_wait(key, "البيانات اليومية ناقصة")
         return   # بيانات ناقصة: لا شراء، وتعاد المحاولة
     if st['decision'] != 'BUY':
         _rv_m2_finish(key, 'SKIPPED', st['why']); return
     wk_ok, wk_text = _weekly_check(sym, 'BUY')
     if wk_ok is None:
+        _rv_wait(key, "بيانات الأسبوعي غير متاحة")
         return   # بيانات غير متاحة: لا شراء، وتعاد المحاولة
     if not wk_ok:
         _rv_m2_finish(key, 'SKIPPED', f"عكس الاتجاه الأسبوعي ({wk_text})"); return
 
     price = _get_latest_price(sym)
     if price is None or price <= 0:
+        _rv_wait(key, "السعر اللحظي غير متاح")
         return
     ok, _why = _open_confirm(sym, 'BUY', price, _m2s_today_open(sym, today))
     if not ok:
+        _rv_wait(key, f"تأكيد الافتتاح: {_why}")
         return   # يبقى PENDING ويعاد الفحص حتى آخر موعد للدخول
     atr = float(r.get('signal_atr') or 0)
     if atr <= 0:
@@ -12371,7 +12386,9 @@ def _rv_m2_process(key, now_et):
     with _entry_lock:
         if _rv_already_traded_since(sym, sig_date):
             _rv_m2_finish(key, 'SKIPPED', "دخول على السهم تم للتو (منع التكرار)"); return
-        if not _slot_take(f"B:{sym}", now_et)[0]:
+        allowed, slot_why = _slot_take(f"B:{sym}", now_et)
+        if not allowed:
+            _rv_wait(key, slot_why)
             return   # يبقى PENDING
         with _ready_vault_lock:
             rec = _ready_vault['records'].get(key)
@@ -12437,7 +12454,7 @@ _BUY_REARM_REASONS = ('تحت القمة', 'كسر', 'لا توجد منطقة',
 
 def _rv_can_rearm(r):
     """لا نعيد تفعيل ما دخلناه أو ما رُفض يدوياً أو من الذكاء الاصطناعي أو الأخبار."""
-    if r.get('entry_method') or r.get('status') == 'WATCHING' or _is_crypto(r['sym']):
+    if r.get('entry_method') or _is_crypto(r['sym']):
         return False
     if time.time() > float(r.get('expires_at', 0)):
         return False
@@ -12469,7 +12486,7 @@ def _rv_buy_watch(now_et):
                 rec = _ready_vault['records'].get(key)
                 if not rec or not _rv_can_rearm(rec):
                     continue
-                rec.update(m2_state='PENDING', pending_method='M1', m2_day=today.isoformat(),
+                rec.update(status='GREEN_OK', m2_state='PENDING', pending_method='M1', m2_day=today.isoformat(),
                            m2_reason='', m2_attempts=0,
                            next_bar_date=st['last_date'].isoformat(), next_bar_open=st['last_open'],
                            next_bar_close=st['last_close'], gap_ref=st['prev_close'])
@@ -13524,7 +13541,8 @@ def _rv_handle_callback(cq, data):
     if act == "stats":
         threading.Thread(target=_rv_send_stats, daemon=True).start()
     elif act == "m2":
-        threading.Thread(target=lambda: send_telegram(_m2s_details_report()), daemon=True).start()
+        threading.Thread(target=lambda: _send_long_telegram(
+            (_buy_reasons_report() + "\n\n" + _m2s_details_report()).split("\n")), daemon=True).start()
     elif act == "csv":
         threading.Thread(target=_rv_send_csv, daemon=True).start()
     elif act == "pg":
@@ -14079,6 +14097,41 @@ def _m2s_start():
             time.sleep(10)
     threading.Thread(target=loop, daemon=True).start()
     print("   🅱️ الطريقة 2 (بيع فعلي، تجريبي) بدأت")
+
+def _buy_reason(r):
+    """السبب المسجل أو المرحلة الحالية لشراء سهم في الخزنة."""
+    state, status = r.get('m2_state'), r.get('status')
+    if r.get('entry_method') or state == 'ENTERED':
+        return "✅ دخلنا"
+    if status == 'WATCHING':
+        return ("⏳ مستني الشمعة اللي بعد الإشارة تقفل؛ لو خضرا يتجدول للجلسة التالية "
+                f"(إغلاق الإشارة {float(r.get('signal_close') or 0):.2f})")
+    if state == 'PENDING':
+        mode = _ctl_get()
+        if mode in ('NO_BUY', 'NONE'):
+            return "⛔ الشراء متوقف من زر التحكم"
+        ok, why = _slot_peek(datetime.now(ET))
+        wait = r.get('m2_reason') or ("" if ok else why)
+        return f"🟠 مجدول ليوم {r.get('m2_day')}" + (f" | {_h(wait)}" if wait else " | لسه ما دخلش")
+    if state in ('SKIPPED', 'MISSED'):
+        return f"❌ لم يدخل: {_h(r.get('m2_reason') or 'بدون سبب مسجل')}"
+    if status == 'RED_ALERTED':
+        return "❌ الشمعة التالية قفلت تحت إغلاق الإشارة"
+    return "❌ غير مجدول للشراء (الشمعة التالية لم تقفل فوق إغلاق الإشارة)"
+
+def _slot_peek(now_et):
+    used, daily, max_open = _slots_used(now_et.date()), _limit_get('day'), _limit_get('open')
+    if len(used) >= daily:
+        return False, f"اكتمل حد اليوم ({daily})"
+    if _open_total() >= max_open:
+        return False, f"وصل حد الصفقات المفتوحة ({max_open})"
+    return True, ''
+
+def _buy_reasons_report():
+    out = ["🟢 <b>الشراء: سبب كل سهم</b>"]
+    for r in sorted(_rv_sorted_records(), key=_record_score, reverse=True):
+        out.append(f"<b>{_h(r['sym'])}</b> ({r.get('signal_bar_date')}): {_buy_reason(r)}")
+    return "\n".join(out)
 
 def _m2s_details_report():
     """حالة كل إشارة في الطريقة 2 وسبب عدم الدخول (الأحدث أولاً)."""
