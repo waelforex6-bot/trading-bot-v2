@@ -14606,16 +14606,18 @@ def _why_report(sym):
         send_telegram(f"⚠️ تعذّر تقرير {_h(sym)}: {_h(e)}")
 
 # ─────────── ماسح خط الإبطال المستقل (تنبيه فقط: لا يعتمد على المؤشر الأساسي ولا ينفذ صفقات) ───────────
-# نفس منطق الباك تست: محاولات فاشلة، اختراق، إعادة اختبار، ثم شمعة صاعدة فوق المستوى.
+# نفس منطق الباك تست: محاولات فاشلة، اختراق، قمة، لمس الخط، والإشارة الشمعة التالية.
 INV_WATCH_ENABLED = True
 INV_WATCH_POLL_SEC = 900       # يتأكد كل 15 دقيقة من وجود شمعة يومية جديدة
 INV_KEEP_DAYS = 10             # مدة بقاء الإشارة المنتهية في القائمة
 INV_SCAN_BARS = 500
-INV_SCAN_FILE = _stable_path(f"invalidation_retest2_{MODE_SUFFIX}.json")
+INV_SCAN_FILE = _stable_path(f"invalidation_retest4_{MODE_SUFFIX}.json")
 _INV_STATUS = {'OPEN': '⏳ قائمة', 'WIN': '✅ حققت الهدف', 'FAIL': '❌ كسرت خط الإبطال'}
 
 def _inv_universe():
-    return sorted(s for s in set(_static_universe()) | set(FULL_WATCHLIST) if not _is_crypto(s))
+    with _ready_vault_lock:
+        vault = {r['sym'] for r in _ready_vault['records'].values()}
+    return sorted(s for s in set(_static_universe()) | set(FULL_WATCHLIST) | vault if not _is_crypto(s))
 
 def _inv_data(sym, bars=INV_SCAN_BARS):
     """الشموع اليومية المكتملة فقط."""
@@ -14717,15 +14719,20 @@ def _inv_chart(sym, df, t):
     for num, day in enumerate(t['tries'], 1):
         mark(day, f"TRY {num}", '#f472b6', False)
     mark(t['breakout_date'], 'BREAKOUT', '#a78bfa', False)
-    mark(t['retest_date'], 'RETEST', '#facc15', True)
-    mark(t['entry_date'], 'BUY', '#22c55e', True)
+    mark(t['retest_date'], 'TOUCH', '#22c55e', True)
+    for i in view.index[view['d'] == _parse_date(t['retest_date'])]:    # السهم الأصفر على الشمعة التالية
+        nxt = i + 1
+        top = view['high'].iloc[nxt] if nxt < n else view['high'].iloc[i]
+        ax.annotate('SIGNAL', (nxt, top), xytext=(0, 32), textcoords='offset points', ha='center',
+                    va='bottom', color='#facc15', fontsize=8, fontweight='bold',
+                    arrowprops={'arrowstyle': '->', 'color': '#facc15'})
     if t['result'] != 'OPEN':
         fail = t['result'] == 'FAIL'
         mark(t['exit_date'], 'BREAK' if fail else 'HIT', '#f97316' if fail else '#38bdf8', buy == fail)
     lo = min(float(view['low'].min()), line, target)
     hi = max(float(view['high'].max()), line, target)
     ax.set_ylim(lo - (hi - lo) * 0.15, hi + (hi - lo) * 0.15)
-    ax.set_xlim(-1, n)
+    ax.set_xlim(-1, n + 1)
     ticks = list(range(0, n, max(1, n // 7)))
     ax.set_xticks(ticks)
     ax.set_xticklabels([view['d'].iloc[i].strftime('%d %b') for i in ticks])
@@ -14754,8 +14761,8 @@ def _inv_show(data):
                f"محاولات فاشلة قبل الاختراق: {len(t['tries'])}",
                f"الدخول {t['entry']:.2f} | الإبطال {t['line']:.2f} | الهدف {t['target']:.2f}"]
         cap += [candle(f"محاولة {num}:", day) for num, day in enumerate(t['tries'], 1)][-4:]
-        cap += [candle("الاختراق:", t['breakout_date']), candle("إعادة الاختبار:", t['retest_date']),
-                candle("شمعة الدخول:", t['entry_date'])]
+        cap += [candle("الاختراق:", t['breakout_date']), candle("لمس الخط:", t['retest_date']),
+                candle("التنبيه عند إغلاق:", t['entry_date'])]
         if t['result'] != 'OPEN':
             cap.append(candle(f"انتهت بعد {t['bars_to_result']} شمعة:", t['exit_date']))
         cap.append(candle("آخر شمعة:", str(df['d'].iloc[-1])))
@@ -14769,7 +14776,9 @@ def _inv_show(data):
 
 def _inv_signals():
     """إشارات الماسح، الأحدث أولاً."""
-    return sorted(_inv_load().get('signals', {}).values(), key=lambda t: t['entry_date'], reverse=True)
+    info = _inv_load()                # بس اللي آخر شمعة منتهية فيه هي اللي لمست الخط
+    return sorted((t for t in info.get('signals', {}).values() if t['entry_date'] == info.get('scanned')),
+                  key=lambda t: t['sym'])
 
 def _inv_build_page(page=0):
     recs, info = _inv_signals(), _inv_load()
@@ -14867,13 +14876,14 @@ def _unexec_send_page(page=0, edit_msg_id=None):
 # ─────────── باك تست خط الإبطال (محاكاة فقط: لا يرسل أوامر ولا يلمس الصفقات أو الخزنة) ───────────
 BT_PIVOT = 2             # القمة = أعلى من شمعتين قبلها وشمعتين بعدها
 BT_MIN_TRIES = 2         # أقل عدد محاولات فاشلة قبل الاختراق
-BT_TOL_ATR = 0.25        # تقارب القمم ولمس المستوى = ربع متوسط المدى (ATR)
+BT_TOL_ATR = 0.25        # تقارب القمم = ربع متوسط المدى (ATR)
+BT_PEAK_ATR = 1.0        # أقل ارتفاع للقمة فوق الخط بعد الاختراق
 BT_BARS = 500            # حوالي سنتين يومي
 BT_CSV = _stable_path(f"invalidation_backtest_{MODE_SUFFIX}.csv")
 _bt_lock = threading.Lock()
 
 def _bt_run_symbol(sym, df):
-    """شراء فقط: محاولات فاشلة تحت مستوى، اختراق، إعادة اختبار من أعلى، ثم شمعة صاعدة.
+    """شراء فقط: محاولات فاشلة تحت مستوى، اختراق، قمة، لمس الخط من أعلى، والإشارة هي الشمعة التالية.
     كل المسافات بالـ ATR (مدى الحركة المعتاد للسهم)، بدون أي نسب مئوية."""
     o, h, l, c = (df[k].astype(float).tolist() for k in ('open', 'high', 'low', 'close'))
     n, w = len(df), BT_PIVOT
@@ -14906,11 +14916,11 @@ def _bt_run_symbol(sym, df):
         for x in range(i + 1, n):
             if c[x] < level:                      # قفل تحت المستوى = الاختبار فشل
                 break
-            if retest is not None and c[x] > o[x] and c[x] > level:
-                entry_i = x
+            # لازم قمة مؤكدة بعد الاختراق، وبعدها السعر ينزل يلمس الخط
+            peaked = any(i < p <= x - w and h[p] >= level + BT_PEAK_ATR * atr for p in peaks)
+            if peaked and l[x] <= level:
+                retest = entry_i = x              # التنبيه عند إغلاق شمعة اللمس، والإشارة هي الشمعة التالية
                 break
-            if retest is None and l[x] <= level + tol:
-                retest = x
         if entry_i is None:
             i += 1
             continue
@@ -15003,7 +15013,7 @@ def _bt_run():
             time.sleep(0.3)             # حتى لا نضغط على مصدر البيانات
         dist = sorted(r['line_distance_pct'] for r in trades)
         out = [f"🧪 <b>نتيجة باك تست خط الإبطال</b>",
-               f"محاولات ≥ {BT_MIN_TRIES} ثم اختراق ثم إعادة اختبار ثم شمعة صاعدة | شراء فقط",
+               f"محاولات ≥ {BT_MIN_TRIES} ثم اختراق ثم قمة ثم لمس الخط، والدخول بإغلاق شمعة اللمس | شراء فقط",
                f"الرموز: {len(syms) - failed} من {len(syms)}", ""]
         out += _bt_report(trades)
         if dist:
