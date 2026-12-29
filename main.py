@@ -1977,6 +1977,7 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
         {"text": "📄 CSV الخزنة", "callback_data": "rvault:csv"},
     ])
     rows.append([{"text": "📊 عداد الشموع", "callback_data": "rvault:stats"}])
+    rows.append([{"text": f"⚪ خط الإبطال ({len(_inv_signals())})", "callback_data": "invlist:open"}])
     rows.append([{"text": "📋 ليه ما دخلش؟ (شراء وبيع)", "callback_data": "rvault:m2"}])
     rows.append([{"text": f"🎛️ التحكم: {_CTL_NAMES[_ctl_get()]}", "callback_data": "ctl:menu"}])
     rows.append([
@@ -2499,6 +2500,14 @@ def start_telegram_listener():
                             threading.Thread(target=_inv_show, args=(data,), daemon=True).start()
                             continue
 
+                        if data.startswith("invlist:"):
+                            _tg_answer_callback(cq.get("id"), "إشارات خط الإبطال")
+                            arg = data.split(":", 1)[1]
+                            mid = (cq.get("message") or {}).get("message_id") if arg.isdigit() else None
+                            threading.Thread(target=_inv_send_page, daemon=True,
+                                             args=(int(arg) if arg.isdigit() else 0, mid)).start()
+                            continue
+
                         if data.startswith("ctl:"):
                             _ctl_handle_callback(cq, data)
                             continue
@@ -2644,6 +2653,11 @@ def start_telegram_listener():
                         continue
                     if not _tg_admin_ids():
                         _is_tg_admin(msg)   # أول من يتفاعل يُسجَّل مشرفاً دائماً
+
+                    # خط الإبطال -> قائمة إشاراته (عرض فقط)
+                    if txt.lstrip("/") in ("7", "٧", "خط الإبطال", "خط الابطال"):
+                        threading.Thread(target=_inv_send_page, args=(0, None), daemon=True).start()
+                        continue
 
                     # 6) رقم 6 -> خزنة إشارات READY
                     if txt.lower() in ("6", "٦", "/6", "/vault", "/ready", "خزنة", "/خزنة"):
@@ -14763,6 +14777,47 @@ def _inv_show(data):
             _send_long_telegram([f"<b>{_h(sym)}: كل الشموع فوق الخط</b>"] + rows, disable_notification=True)
     except Exception as e:
         print(f"   ⚠️ inv show: {e}")
+
+def _inv_signals():
+    """إشارات خط الإبطال فقط (التي تحقق فيها الشرط)، الأحدث أولاً. قراءة فقط."""
+    try:
+        with open(INV_WATCH_FILE, "r", encoding="utf-8") as f:
+            items = json.load(f).values()
+        uniq = {(x['sym'], x['reclaim_date']): x for x in items if x.get('reclaim_date')}
+        return sorted(uniq.values(), key=lambda x: x['reclaim_date'], reverse=True)
+    except Exception:
+        return []
+
+def _inv_build_page(page=0):
+    recs = _inv_signals()
+    pages = max(1, (len(recs) + 7) // 8)
+    page = max(0, min(page, pages - 1))
+    chunk = recs[page * 8:(page + 1) * 8]
+    lines = [f"⚪ <b>إشارات خط الإبطال</b> | الإجمالي {len(recs)} | صفحة {page + 1}/{pages}", ""]
+    for r in chunk:
+        lines.append(f"<b>{_h(r['sym'])}</b> | الخط {r['line']:.2f}\n"
+                     f"   إشارة {r['signal_bar_date']} | كسر {r['break_date']}\n"
+                     f"   أول إغلاق فوقه {r['reclaim_date']} @ {r['reclaim_close']:.2f}")
+    if not chunk:
+        lines.append("لا توجد إشارات تحقق فيها الشرط حتى الآن.")
+    btns = [{"text": f"📈 {r['sym']} {r['reclaim_date'][5:]}", "callback_data":
+             f"inv:{r['sym']}:{r['signal_bar_date']}:{r['line']:.4f}:{r['break_date']}"} for r in chunk]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    nav = []
+    if page > 0: nav.append({"text": "◀️ السابق", "callback_data": f"invlist:{page - 1}"})
+    if page < pages - 1: nav.append({"text": "التالي ▶️", "callback_data": f"invlist:{page + 1}"})
+    if nav: rows.append(nav)
+    rows.append([{"text": "🔄 تحديث", "callback_data": f"invlist:{page}"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+def _inv_send_page(page=0, edit_msg_id=None):
+    try:
+        text, kb = _inv_build_page(page)
+        if edit_msg_id and _rv_edit_text(edit_msg_id, text, kb):
+            return
+        send_telegram(text, reply_markup=kb, disable_notification=True)
+    except Exception as e:
+        print(f"   ⚠️ inv page: {e}")
 
 def start_invalidation_watch():
     if not (INV_WATCH_ENABLED and READY_VAULT_ENABLED):
