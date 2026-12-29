@@ -1978,6 +1978,7 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
     ])
     rows.append([{"text": "📊 عداد الشموع", "callback_data": "rvault:stats"}])
     rows.append([{"text": f"⚪ خط الإبطال ({len(_inv_signals())})", "callback_data": "invlist:open"}])
+    rows.append([{"text": "🧪 باك تست خط الإبطال", "callback_data": "invbt"}])
     rows.append([{"text": "📋 ليه ما دخلش؟ (شراء وبيع)", "callback_data": "rvault:m2"}])
     rows.append([{"text": f"🎛️ التحكم: {_CTL_NAMES[_ctl_get()]}", "callback_data": "ctl:menu"}])
     rows.append([
@@ -2500,6 +2501,11 @@ def start_telegram_listener():
                             threading.Thread(target=_inv_show, args=(data,), daemon=True).start()
                             continue
 
+                        if data == "invbt":
+                            _tg_answer_callback(cq.get("id"), "تشغيل الباك تست...")
+                            threading.Thread(target=_bt_run, daemon=True).start()
+                            continue
+
                         if data.startswith("invlist:"):
                             _tg_answer_callback(cq.get("id"), "إشارات خط الإبطال")
                             arg = data.split(":", 1)[1]
@@ -2653,6 +2659,10 @@ def start_telegram_listener():
                         continue
                     if not _tg_admin_ids():
                         _is_tg_admin(msg)   # أول من يتفاعل يُسجَّل مشرفاً دائماً
+
+                    if txt.lstrip("/") in ("8", "٨", "باك تست", "باك تست خط الإبطال"):
+                        threading.Thread(target=_bt_run, daemon=True).start()
+                        continue
 
                     # خط الإبطال -> قائمة إشاراته (عرض فقط)
                     if txt.lstrip("/") in ("7", "٧", "خط الإبطال", "خط الابطال"):
@@ -14840,6 +14850,153 @@ def start_invalidation_watch():
             time.sleep(INV_WATCH_POLL_SEC)
     threading.Thread(target=loop, daemon=True).start()
     print(f"   👁️ Invalidation watch started (alerts only | file={os.path.basename(INV_WATCH_FILE)})")
+
+# ─────────── باك تست خط الإبطال (محاكاة فقط: لا يرسل أوامر ولا يلمس الصفقات أو الخزنة) ───────────
+BT_MOVE_PCT = 4.0        # الحركة التراكمية المطلوبة (%)
+BT_MOVE_BARS = 5         # تتجمع خلال كام شمعة كحد أقصى
+BT_TARGET_PCT = 4.0      # هدف ثابت من سعر الدخول (%)
+BT_MARGIN_FRAC = 0.05    # الهامش (الشعرة) = 5% من طول شمعة الدخول
+BT_REQUIRE_CONFIRM = False   # True = لا يدخل إلا لو شمعة الدخول قفلت في نفس اتجاه الحركة
+BT_BARS = 500            # حوالي سنتين يومي
+BT_CSV = _stable_path(f"invalidation_backtest_{MODE_SUFFIX}.csv")
+_bt_lock = threading.Lock()
+
+def _bt_run_symbol(sym, df):
+    """df: شموع يومية مكتملة وبها العمود d. يرجع قائمة الصفقات الافتراضية."""
+    o, h, l, c = (df[k].astype(float).tolist() for k in ('open', 'high', 'low', 'close'))
+    out, i, floor, n = [], 1, 0, len(df)
+    while i + 1 < n:
+        # الحركة التراكمية: من أدنى/أعلى إغلاق خلال آخر BT_MOVE_BARS شموع
+        start = max(floor, i - BT_MOVE_BARS)
+        window = c[start:i]
+        if not window:
+            i += 1
+            continue
+        up = (c[i] / min(window) - 1) * 100
+        down = (c[i] / max(window) - 1) * 100
+        if up >= BT_MOVE_PCT and up >= -down:
+            d, move, base = 1, up, start + window.index(min(window))
+        elif -down >= BT_MOVE_PCT:
+            d, move, base = -1, down, start + window.index(max(window))
+        else:
+            i += 1
+            continue
+        j = i + 1                       # الشمعة التالية: الدخول على إغلاقها
+        if BT_REQUIRE_CONFIRM and (c[j] - c[i]) * d <= 0:
+            i += 1
+            continue
+        entry = c[j]
+        margin = (h[j] - l[j]) * BT_MARGIN_FRAC
+        line = l[j] - margin if d == 1 else h[j] + margin
+        if line == entry:               # شمعة بلا مدى
+            i += 1
+            continue
+        target = entry * (1 + d * BT_TARGET_PCT / 100)
+        result, exit_px, k = 'OPEN', c[-1], n - 1
+        for x in range(j + 1, n):
+            if (l[x] <= line if d == 1 else h[x] >= line):     # لمس الخط = فشل (وله الأولوية)
+                result, k = 'FAIL', x
+                exit_px = min(o[x], line) if d == 1 else max(o[x], line)
+                break
+            if (h[x] >= target if d == 1 else l[x] <= target):
+                result, k = 'WIN', x
+                exit_px = max(o[x], target) if d == 1 else min(o[x], target)
+                break
+        out.append({
+            'sym': sym, 'result': result, 'side': 'BUY' if d == 1 else 'SELL',
+            'move_start': df['d'].iloc[base], 'move_done': df['d'].iloc[i],
+            'move_bars': i - base, 'move_pct': round(move, 2),
+            'entry_date': df['d'].iloc[j], 'entry': round(entry, 4),
+            'line': round(line, 4), 'line_distance_pct': round(abs(entry - line) / entry * 100, 3),
+            'target': round(target, 4), 'bars_to_result': k - j,
+            'exit_date': df['d'].iloc[k], 'exit': round(exit_px, 4),
+            'pnl_pct': round(d * (exit_px - entry) / entry * 100, 2)})
+        if result == 'OPEN':
+            break
+        floor = k                       # حركة جديدة تُحسب من بعد انتهاء الصفقة
+        i = k + 1
+    return out
+
+def _bt_line(title, rows):
+    if not rows:
+        return f"{title}: لا توجد حالات"
+    wins = [r for r in rows if r['result'] == 'WIN']
+    fails = [r for r in rows if r['result'] == 'FAIL']
+    closed = len(wins) + len(fails)
+    def avg(x):
+        return f"{sum(r['bars_to_result'] for r in x) / len(x):.1f}" if x else "-"
+    rate = f"{len(wins) / closed * 100:.0f}%" if closed else "-"
+    pnl = f"{sum(r['pnl_pct'] for r in wins + fails) / closed:+.2f}%" if closed else "-"
+    return (f"{title}: ✅ {len(wins)} (بعد {avg(wins)} شمعة) | ❌ {len(fails)} (بعد {avg(fails)} شمعة) | "
+            f"⏳ {len(rows) - closed} | نجاح {rate} | متوسط {pnl}")
+
+def _bt_report(trades):
+    by_sym = defaultdict(list)
+    for r in trades:
+        by_sym[r['sym']].append(r)
+    def net(sym):
+        return sum(r['pnl_pct'] for r in by_sym[sym] if r['result'] != 'OPEN')
+    ranked = sorted(by_sym, key=net, reverse=True)
+    out = [_bt_line("الإجمالي", trades),
+           _bt_line("🟢 شراء", [r for r in trades if r['side'] == 'BUY']),
+           _bt_line("🔴 بيع", [r for r in trades if r['side'] == 'SELL'])]
+    for label, res in (("✅ النجاح", 'WIN'), ("❌ الفشل", 'FAIL')):
+        bars = [r['bars_to_result'] for r in trades if r['result'] == res]
+        out.append(f"{label} حسب عدد الشموع: 1: {sum(b == 1 for b in bars)} | 2-3: {sum(2 <= b <= 3 for b in bars)} | "
+                   f"4-5: {sum(4 <= b <= 5 for b in bars)} | 6+: {sum(b >= 6 for b in bars)}")
+    groups = (("🏆 <b>رموز صافيها رابح</b>", [x for x in ranked if net(x) > 0]),
+              ("💥 <b>رموز صافيها خاسر</b>", [x for x in ranked if net(x) < 0]),
+              ("➖ <b>بدون صافي</b>", [x for x in ranked if net(x) == 0]))
+    for title, syms in groups:
+        if syms:
+            out += ["", title] + [f"{_bt_line('<b>' + _h(x) + '</b>', by_sym[x])} | الصافي {net(x):+.1f}%"
+                                  for x in syms]
+    return out
+
+def _bt_run():
+    if not _bt_lock.acquire(blocking=False):
+        send_telegram("🧪 الباك تست شغال بالفعل، استنى النتيجة.", disable_notification=True)
+        return
+    try:
+        with _ready_vault_lock:
+            syms = {r['sym'] for r in _ready_vault['records'].values()}
+        syms = sorted(s for s in syms | set(FULL_WATCHLIST) if not _is_crypto(s))
+        send_telegram(f"🧪 بدأ باك تست خط الإبطال على {len(syms)} رمز، النتيجة هتوصلك لما يخلص.",
+                      disable_notification=True)
+        trades, failed = [], 0
+        done = last_completed_trading_date()
+        for sym in syms:
+            try:
+                df = _fetch_yfinance_bars(sym, n_bars=BT_BARS)
+                if df is None or df.empty:
+                    failed += 1
+                    continue
+                df = df.sort_values('timestamp').reset_index(drop=True)
+                df['d'] = [_rv_bar_date(x, False) for x in df['timestamp']]
+                trades += _bt_run_symbol(sym, df[df['d'] <= done].reset_index(drop=True))
+            except Exception as e:
+                failed += 1
+                print(f"   ⚠️ backtest {sym}: {e}")
+            time.sleep(0.3)             # حتى لا نضغط على مصدر البيانات
+        dist = sorted(r['line_distance_pct'] for r in trades)
+        out = [f"🧪 <b>نتيجة باك تست خط الإبطال</b>",
+               f"حركة تراكمية ≥ {BT_MOVE_PCT:g}% خلال {BT_MOVE_BARS} شموع | هدف {BT_TARGET_PCT:g}% | "
+               f"هامش {BT_MARGIN_FRAC * 100:g}% من شمعة الدخول",
+               f"الرموز: {len(syms) - failed} من {len(syms)}", ""]
+        out += _bt_report(trades)
+        if dist:
+            out.append(f"\n📏 المسافة بين الدخول وخط الإبطال: الوسيط {dist[len(dist) // 2]:.2f}% "
+                       f"(من {dist[0]:.2f}% إلى {dist[-1]:.2f}%)")
+        out.append("ℹ️ محاكاة فقط بدون عمولات أو سبريد، ولم تُفتح أي صفقة.")
+        _send_long_telegram(out)
+        if trades:
+            pd.DataFrame(trades).to_csv(BT_CSV, index=False, encoding='utf-8-sig')
+            _send_telegram_document(BT_CSV, caption=f"🧪 تفاصيل الباك تست ({len(trades)} حالة)")
+    except Exception as e:
+        print(f"   ⚠️ backtest: {e}")
+        send_telegram(f"⚠️ تعذّر الباك تست: {_h(e)}")
+    finally:
+        _bt_lock.release()
 
 def main():
     print("=" * 50)
