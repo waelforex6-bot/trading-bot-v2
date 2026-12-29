@@ -14606,12 +14606,12 @@ def _why_report(sym):
         send_telegram(f"⚠️ تعذّر تقرير {_h(sym)}: {_h(e)}")
 
 # ─────────── ماسح خط الإبطال المستقل (تنبيه فقط: لا يعتمد على المؤشر الأساسي ولا ينفذ صفقات) ───────────
-# نفس منطق الباك تست: حركة تراكمية ثم دخول على إغلاق الشمعة التالية، والخط تحت/فوق شمعة الدخول.
+# نفس منطق الباك تست: محاولات فاشلة، اختراق، إعادة اختبار، ثم شمعة صاعدة فوق المستوى.
 INV_WATCH_ENABLED = True
 INV_WATCH_POLL_SEC = 900       # يتأكد كل 15 دقيقة من وجود شمعة يومية جديدة
 INV_KEEP_DAYS = 10             # مدة بقاء الإشارة المنتهية في القائمة
-INV_SCAN_BARS = 250
-INV_SCAN_FILE = _stable_path(f"invalidation_scan_{MODE_SUFFIX}.json")
+INV_SCAN_BARS = 500
+INV_SCAN_FILE = _stable_path(f"invalidation_retest2_{MODE_SUFFIX}.json")
 _INV_STATUS = {'OPEN': '⏳ قائمة', 'WIN': '✅ حققت الهدف', 'FAIL': '❌ كسرت خط الإبطال'}
 
 def _inv_universe():
@@ -14669,10 +14669,9 @@ def _inv_scan(state):
         return
     print(f"   👁️ INV scan {done}: {len(syms)} symbols | new={len(new)} closed={len(closed)} failed={failed}")
     if new or closed:        # رسالة ملخص واحدة بدل رسالة لكل سهم
-        buy = sum(t['side'] == 'BUY' for t in new)
         ok = send_telegram(
             f"⚪ <b>ماسح خط الإبطال</b> | {done}\n"
-            f"إشارات جديدة: {len(new)} (🟢 {buy} | 🔴 {len(new) - buy})\n"
+            f"إشارات شراء جديدة: {len(new)}\n"
             f"انتهت: ✅ {sum(t['result'] == 'WIN' for t in closed)} | ❌ {sum(t['result'] == 'FAIL' for t in closed)}\n"
             "ℹ️ تنبيه فقط، لم تُنفذ أي صفقة.",
             reply_markup={"inline_keyboard": [[{"text": "خط الإبطال", "callback_data": "invlist:open"}]]},
@@ -14691,7 +14690,8 @@ def _inv_chart(sym, df, t):
         return None
     from matplotlib.figure import Figure
     from matplotlib.patches import Rectangle
-    view = df.tail(CHART_BARS).reset_index(drop=True)
+    span = int((df['d'] >= _parse_date(t['tries'][0])).sum()) + 5
+    view = df.tail(max(CHART_BARS, span)).reset_index(drop=True)
     n = len(view)
     line, target, buy = t['line'], t['target'], t['side'] == 'BUY'
     fig = Figure(figsize=(10, 6), facecolor='#0b1120')
@@ -14714,7 +14714,11 @@ def _inv_chart(sym, df, t):
                         va='top' if below else 'bottom', color=col, fontsize=8, fontweight='bold',
                         arrowprops={'arrowstyle': '->', 'color': col})
 
-    mark(t['entry_date'], t['side'], '#22c55e' if buy else '#ef4444', buy)
+    for num, day in enumerate(t['tries'], 1):
+        mark(day, f"TRY {num}", '#f472b6', False)
+    mark(t['breakout_date'], 'BREAKOUT', '#a78bfa', False)
+    mark(t['retest_date'], 'RETEST', '#facc15', True)
+    mark(t['entry_date'], 'BUY', '#22c55e', True)
     if t['result'] != 'OPEN':
         fail = t['result'] == 'FAIL'
         mark(t['exit_date'], 'BREAK' if fail else 'HIT', '#f97316' if fail else '#38bdf8', buy == fail)
@@ -14747,9 +14751,11 @@ def _inv_show(data):
         cap = [f"{'🟢' if t['side'] == 'BUY' else '🔴'} <b>{_h(sym)}</b> | "
                f"{'إشارة صعود (شراء)' if t['side'] == 'BUY' else 'إشارة هبوط (بيع)'}",
                f"الحالة: <b>{_INV_STATUS[t['result']]}</b>",
-               f"الحركة: {t['move_pct']:+.2f}% خلال {t['move_bars']} شموع",
-               f"الدخول {t['entry']:.2f} | الإبطال {t['line']:.2f} ({t['line_distance_pct']:.2f}%) | الهدف {t['target']:.2f}",
-               candle("شمعة الدخول:", t['entry_date'])]
+               f"محاولات فاشلة قبل الاختراق: {len(t['tries'])}",
+               f"الدخول {t['entry']:.2f} | الإبطال {t['line']:.2f} | الهدف {t['target']:.2f}"]
+        cap += [candle(f"محاولة {num}:", day) for num, day in enumerate(t['tries'], 1)][-4:]
+        cap += [candle("الاختراق:", t['breakout_date']), candle("إعادة الاختبار:", t['retest_date']),
+                candle("شمعة الدخول:", t['entry_date'])]
         if t['result'] != 'OPEN':
             cap.append(candle(f"انتهت بعد {t['bars_to_result']} شمعة:", t['exit_date']))
         cap.append(candle("آخر شمعة:", str(df['d'].iloc[-1])))
@@ -14859,69 +14865,80 @@ def _unexec_send_page(page=0, edit_msg_id=None):
         print(f"   ⚠️ unexec page: {e}")
 
 # ─────────── باك تست خط الإبطال (محاكاة فقط: لا يرسل أوامر ولا يلمس الصفقات أو الخزنة) ───────────
-BT_MOVE_PCT = 4.0        # الحركة التراكمية المطلوبة (%)
-BT_MOVE_BARS = 5         # تتجمع خلال كام شمعة كحد أقصى
-BT_TARGET_PCT = 4.0      # هدف ثابت من سعر الدخول (%)
-BT_MARGIN_FRAC = 0.05    # الهامش (الشعرة) = 5% من طول شمعة الدخول
-BT_REQUIRE_CONFIRM = False   # True = لا يدخل إلا لو شمعة الدخول قفلت في نفس اتجاه الحركة
+BT_PIVOT = 2             # القمة = أعلى من شمعتين قبلها وشمعتين بعدها
+BT_MIN_TRIES = 2         # أقل عدد محاولات فاشلة قبل الاختراق
+BT_TOL_ATR = 0.25        # تقارب القمم ولمس المستوى = ربع متوسط المدى (ATR)
 BT_BARS = 500            # حوالي سنتين يومي
 BT_CSV = _stable_path(f"invalidation_backtest_{MODE_SUFFIX}.csv")
 _bt_lock = threading.Lock()
 
 def _bt_run_symbol(sym, df):
-    """df: شموع يومية مكتملة وبها العمود d. يرجع قائمة الصفقات الافتراضية."""
+    """شراء فقط: محاولات فاشلة تحت مستوى، اختراق، إعادة اختبار من أعلى، ثم شمعة صاعدة.
+    كل المسافات بالـ ATR (مدى الحركة المعتاد للسهم)، بدون أي نسب مئوية."""
     o, h, l, c = (df[k].astype(float).tolist() for k in ('open', 'high', 'low', 'close'))
-    out, i, floor, n = [], 1, 0, len(df)
-    while i + 1 < n:
-        # الحركة التراكمية: من أدنى/أعلى إغلاق خلال آخر BT_MOVE_BARS شموع
-        start = max(floor, i - BT_MOVE_BARS)
-        window = c[start:i]
-        if not window:
+    n, w = len(df), BT_PIVOT
+    tr = [h[0] - l[0]] + [max(h[x] - l[x], abs(h[x] - c[x - 1]), abs(l[x] - c[x - 1])) for x in range(1, n)]
+    peaks = [p for p in range(w, n - w) if h[p] == max(h[p - w:p + w + 1])]
+    out, i, floor = [], 20, 0
+    while i < n:
+        atr = sum(tr[i - 14:i]) / 14
+        tol = atr * BT_TOL_ATR
+        # القمم المؤكدة قبل شمعة الاختراق فقط (بدون نظر للمستقبل)
+        ps = [p for p in peaks if floor <= p <= i - 1 - w]
+        best = None
+        for p in ps:
+            level = h[p]
+            if not (c[i - 1] <= level < c[i]):
+                continue
+            tries = []
+            for q in ps:
+                if level - tol <= h[q] <= level and (not tries or q - tries[-1] > w):
+                    tries.append(q)
+            if len(tries) < BT_MIN_TRIES or max(c[tries[0]:i]) > level:
+                continue
+            if best is None or (len(tries), level) > (len(best[1]), best[0]):
+                best = (level, tries)
+        if best is None:
             i += 1
             continue
-        up = (c[i] / min(window) - 1) * 100
-        down = (c[i] / max(window) - 1) * 100
-        if up >= BT_MOVE_PCT and up >= -down:
-            d, move, base = 1, up, start + window.index(min(window))
-        elif -down >= BT_MOVE_PCT:
-            d, move, base = -1, down, start + window.index(max(window))
-        else:
-            i += 1
-            continue
-        j = i + 1                       # الشمعة التالية: الدخول على إغلاقها
-        if BT_REQUIRE_CONFIRM and (c[j] - c[i]) * d <= 0:
-            i += 1
-            continue
-        entry = c[j]
-        margin = (h[j] - l[j]) * BT_MARGIN_FRAC
-        line = l[j] - margin if d == 1 else h[j] + margin
-        if line == entry:               # شمعة بلا مدى
-            i += 1
-            continue
-        target = entry * (1 + d * BT_TARGET_PCT / 100)
-        result, exit_px, k = 'OPEN', c[-1], n - 1
-        for x in range(j + 1, n):
-            if (l[x] <= line if d == 1 else h[x] >= line):     # لمس الخط = فشل (وله الأولوية)
-                result, k = 'FAIL', x
-                exit_px = min(o[x], line) if d == 1 else max(o[x], line)
+        level, tries = best
+        retest = entry_i = None
+        for x in range(i + 1, n):
+            if c[x] < level:                      # قفل تحت المستوى = الاختبار فشل
                 break
-            if (h[x] >= target if d == 1 else l[x] <= target):
-                result, k = 'WIN', x
-                exit_px = max(o[x], target) if d == 1 else min(o[x], target)
+            if retest is not None and c[x] > o[x] and c[x] > level:
+                entry_i = x
+                break
+            if retest is None and l[x] <= level + tol:
+                retest = x
+        if entry_i is None:
+            i += 1
+            continue
+        entry = c[entry_i]
+        target = level + (level - min(l[tries[0]:i + 1]))     # ارتفاع نطاق المحاولات فوق المستوى
+        if target <= entry:
+            i = entry_i + 1
+            continue
+        result, exit_px, k = 'OPEN', c[-1], n - 1
+        for x in range(entry_i + 1, n):
+            if c[x] < level:                      # إغلاق تحت خط الإبطال = فشل
+                result, exit_px, k = 'FAIL', c[x], x
+                break
+            if h[x] >= target:
+                result, exit_px, k = 'WIN', max(o[x], target), x
                 break
         out.append({
-            'sym': sym, 'result': result, 'side': 'BUY' if d == 1 else 'SELL',
-            'move_start': df['d'].iloc[base], 'move_done': df['d'].iloc[i],
-            'move_bars': i - base, 'move_pct': round(move, 2),
-            'entry_date': df['d'].iloc[j], 'entry': round(entry, 4),
-            'line': round(line, 4), 'line_distance_pct': round(abs(entry - line) / entry * 100, 3),
-            'target': round(target, 4), 'bars_to_result': k - j,
+            'sym': sym, 'result': result, 'side': 'BUY',
+            'tries': [df['d'].iloc[q].isoformat() for q in tries],
+            'breakout_date': df['d'].iloc[i], 'retest_date': df['d'].iloc[retest],
+            'entry_date': df['d'].iloc[entry_i], 'entry': round(entry, 4), 'line': round(level, 4),
+            'line_distance_pct': round((entry - level) / entry * 100, 3),
+            'target': round(target, 4), 'bars_to_result': k - entry_i,
             'exit_date': df['d'].iloc[k], 'exit': round(exit_px, 4),
-            'pnl_pct': round(d * (exit_px - entry) / entry * 100, 2)})
+            'pnl_pct': round((exit_px - entry) / entry * 100, 2)})
         if result == 'OPEN':
             break
-        floor = k                       # حركة جديدة تُحسب من بعد انتهاء الصفقة
-        i = k + 1
+        floor, i = k, k + 1
     return out
 
 def _bt_line(title, rows):
@@ -14945,8 +14962,7 @@ def _bt_report(trades):
         return sum(r['pnl_pct'] for r in by_sym[sym] if r['result'] != 'OPEN')
     ranked = sorted(by_sym, key=net, reverse=True)
     out = [_bt_line("الإجمالي", trades),
-           _bt_line("🟢 شراء", [r for r in trades if r['side'] == 'BUY']),
-           _bt_line("🔴 بيع", [r for r in trades if r['side'] == 'SELL'])]
+           ]
     for label, res in (("✅ النجاح", 'WIN'), ("❌ الفشل", 'FAIL')):
         bars = [r['bars_to_result'] for r in trades if r['result'] == res]
         out.append(f"{label} حسب عدد الشموع: 1: {sum(b == 1 for b in bars)} | 2-3: {sum(2 <= b <= 3 for b in bars)} | "
@@ -14987,8 +15003,7 @@ def _bt_run():
             time.sleep(0.3)             # حتى لا نضغط على مصدر البيانات
         dist = sorted(r['line_distance_pct'] for r in trades)
         out = [f"🧪 <b>نتيجة باك تست خط الإبطال</b>",
-               f"حركة تراكمية ≥ {BT_MOVE_PCT:g}% خلال {BT_MOVE_BARS} شموع | هدف {BT_TARGET_PCT:g}% | "
-               f"هامش {BT_MARGIN_FRAC * 100:g}% من شمعة الدخول",
+               f"محاولات ≥ {BT_MIN_TRIES} ثم اختراق ثم إعادة اختبار ثم شمعة صاعدة | شراء فقط",
                f"الرموز: {len(syms) - failed} من {len(syms)}", ""]
         out += _bt_report(trades)
         if dist:
