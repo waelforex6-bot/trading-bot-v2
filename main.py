@@ -14611,13 +14611,42 @@ INV_WATCH_ENABLED = True
 INV_WATCH_POLL_SEC = 900       # يتأكد كل 15 دقيقة من وجود شمعة يومية جديدة
 INV_KEEP_DAYS = 10             # مدة بقاء الإشارة المنتهية في القائمة
 INV_SCAN_BARS = 500
-INV_SCAN_FILE = _stable_path(f"invalidation_retest4_{MODE_SUFFIX}.json")
+INV_BATCH = 100
+INV_SCAN_FILE = _stable_path(f"invalidation_retest5_{MODE_SUFFIX}.json")
 _INV_STATUS = {'OPEN': '⏳ قائمة', 'WIN': '✅ حققت الهدف', 'FAIL': '❌ كسرت خط الإبطال'}
 
 def _inv_universe():
-    with _ready_vault_lock:
-        vault = {r['sym'] for r in _ready_vault['records'].values()}
-    return sorted(s for s in set(_static_universe()) | set(FULL_WATCHLIST) | vault if not _is_crypto(s))
+    """السوق الأمريكي كله من Alpaca، مستقل عن قوائم المتابعة وخزنة READY."""
+    syms, _ = _load_tradable_assets()
+    return list(syms)
+
+def _inv_batches(syms):
+    """شموع يومية مكتملة على دفعات (100 رمز في الطلب) بدل طلب لكل سهم."""
+    done = last_completed_trading_date()
+    end = datetime.now(ET).date() + timedelta(days=1)
+    start = end - timedelta(days=int(INV_SCAN_BARS * 1.55) + 60)
+    for k in range(0, len(syms), INV_BATCH):
+        chunk = syms[k:k + INV_BATCH]
+        try:
+            raw = yf.download([_yf_symbol(x) for x in chunk], start=start, end=end, interval="1d",
+                              auto_adjust=False, group_by='ticker', threads=True, progress=False)
+        except Exception as e:
+            print(f"   ⚠️ inv batch {k}: {e}")
+            raw = None
+        for sym in chunk:
+            try:
+                df = raw[_yf_symbol(sym)].dropna(subset=['Open', 'High', 'Low', 'Close']).reset_index()
+                df.columns = [str(c).lower() for c in df.columns]
+                ts = pd.to_datetime(df['date'])
+                if ts.dt.tz is None:
+                    ts = ts.dt.tz_localize('America/New_York')
+                df['d'] = [_rv_bar_date(x, False) for x in ts.dt.tz_convert('UTC')]
+                df = df[df['d'] <= done].tail(INV_SCAN_BARS).reset_index(drop=True)
+            except Exception:
+                df = None
+            yield sym, df
+        print(f"   👁️ INV scan progress: {min(k + INV_BATCH, len(syms))}/{len(syms)}")
+        time.sleep(1.0)
 
 def _inv_data(sym, bars=INV_SCAN_BARS):
     """الشموع اليومية المكتملة فقط."""
@@ -14642,9 +14671,8 @@ def _inv_scan(state):
     old, found, failed = state.get('signals', {}), {}, 0
     new, closed = [], []
     syms = _inv_universe()
-    for sym in syms:
+    for sym, df in _inv_batches(syms):
         try:
-            df = _inv_data(sym)
             if df is None or df.empty or df['d'].iloc[-1] != done:
                 failed += 1
                 if sym in old: found[sym] = old[sym]
@@ -14665,7 +14693,6 @@ def _inv_scan(state):
             failed += 1
             if sym in old: found[sym] = old[sym]
             print(f"   ⚠️ inv scan {sym}: {e}")
-        time.sleep(0.3)
     if not syms or failed > len(syms) / 2:
         print(f"   ⚠️ inv scan: تعذّر جلب {failed}/{len(syms)}، إعادة المحاولة لاحقاً")
         return
