@@ -3718,7 +3718,7 @@ def _collect_performance_dashboard_data(capture_snapshot=True):
         notional_est = float(notional_db or (ep * qo) or 0.0)
 
         is_legacy_or_sync = ticket_s.startswith('SYNC-') or (src_s == 'alpaca_sync')
-        is_new_bot_trade = (not is_legacy_or_sync) and (notional_est >= PERF_NEW_TRADE_MIN_USD or src_s == 'scanner_s3')
+        is_new_bot_trade = (not is_legacy_or_sync) and (notional_est >= PERF_NEW_TRADE_MIN_USD or src_s in ('scanner_s3', 'invalidation'))
 
         if status == 'OPEN':
             sec_any = sec_db or (live_open_snap.get(ticker) or {}).get('sector') or _resolve_unified_sector(ticker)
@@ -7727,6 +7727,7 @@ def _do_safety_exit(ticker, t, price):
     return _apply_full_exit_result(ticker, t, fq, fp, "⚠️ SAFETY", mark_safety=True)
 
 def _do_news_exit(ticker, t, price, reason):
+    if t.get('source') == 'invalidation': return False
     _cancel_tp_if_any(t)
     qty = round(t['qty_remaining'], 8)
     if qty <= 0:
@@ -8027,6 +8028,7 @@ def _reset_stage1_profit_lock_on_below_entry(ticker, t, price):
 
 @_with_trade_lock(timeout=60)
 def _bar_close_exit_check(ticker, t, prev_close):
+    if t.get('source') == 'invalidation': return False
     atr = t.get('atr') or 0
     if atr <= 0: return False
     entry = t.get('entry', 0)
@@ -8068,6 +8070,8 @@ def _bar_close_exit_check(ticker, t, prev_close):
     return False
 
 def _tick_exit_check(ticker, t, price, preclose_guard=False):
+    if t.get('source') == 'invalidation':
+        return _inv_exit_check(ticker, t, price)
     _e0 = t.get('entry', 0) or 0
     if _e0 > 0 and price > 0 and price <= round(_e0 * (1 - HARD_STOP_PCT), 4):
         return _do_catastrophic_exit(ticker, t, price)
@@ -10377,6 +10381,9 @@ def _monitor_single_trade(ticker, t, cached_price=None):
         if is_c:
             _crypto_bar_tick(ticker, t, price)
             if ticker not in open_trades: return
+        if t.get('source') == 'invalidation':
+            _inv_exit_check(ticker, t, price)
+            return
         _maybe_downgrade_profit_mode(ticker, t)
         preclose = _is_preclose_guard_window(is_c)
         _tick_exit_check(ticker, t, price, preclose_guard=preclose)
@@ -10420,7 +10427,7 @@ def start_trade_monitor(interval_sec=10):
 def check_time_stop(ticker, price=0.0):
     if not TIME_STOP_ENABLED: return False   # الوقف الزمني ملغي
     t = open_trades.get(ticker)
-    if not t or t.get('_closing_manual') or t.get('profit_lock_active'): return False
+    if not t or t.get('_closing_manual') or t.get('profit_lock_active') or t.get('source') == 'invalidation': return False
     if t.get('bars_held', 0) < GRACE_PERIOD_BARS: return False
     if t.get('rule2_triggered') or t['qty_remaining'] < 2: return False
     try: days_held = (datetime.now(ET) - _entry_dt_et(t['entry_time'])).days
@@ -11688,6 +11695,7 @@ def _rep_stage3(ds, bd):
     return L
 
 def _mode_of(t):
+    if t.get('source') == 'invalidation': return "⚪ خط الإبطال"
     pm = t.get('profit_mode') or ''
     pm_tag = f" [{pm}]" if pm else ""
     if t.get('profit_lock_active'):
@@ -11765,7 +11773,8 @@ def _rep_stage4(ds, bd):
                 src = {
                     'alpaca_sync': "مزامنة من Alpaca (لا سجل DB  وقت الفتح الحقيقي غير معروف)",
                     'db_legacy': "سجل قديم (قبل v019.10) بلا مسار موثّق",
-                    'scanner_s3': "من الفلاتر S1➜S2➜S3"
+                    'scanner_s3': "من الفلاتر S1➜S2➜S3",
+                    'invalidation': "خط الإبطال (مستقلة)"
                 }.get(t.get('source'), "")
                 L.append(f"          {_h(t.get('ticket') or '')} | "
                          + (f"فُتحت {_fmt_t(opened, True)} ({_age_txt(opened)})" if known else "وقت الفتح: غير معروف")
@@ -14613,7 +14622,7 @@ INV_KEEP_DAYS = 10             # مدة بقاء الإشارة المنتهية
 INV_SCAN_BARS = 500
 INV_BATCH = 100
 INV_SCAN_FILE = _stable_path(f"invalidation_retest5_{MODE_SUFFIX}.json")
-_INV_STATUS = {'OPEN': '⏳ قائمة', 'WIN': '✅ حققت الهدف', 'FAIL': '❌ كسرت خط الإبطال'}
+_INV_STATUS = {'OPEN': '⏳ قائمة', 'WIN': '✅ حققت الهدف', 'FAIL': '❌ خرجت بخسارة'}
 
 def _inv_universe():
     """السوق الأمريكي كله من Alpaca، مستقل عن قوائم المتابعة وخزنة READY."""
@@ -14702,7 +14711,7 @@ def _inv_scan(state):
             f"⚪ <b>ماسح خط الإبطال</b> | {done}\n"
             f"إشارات شراء جديدة: {len(new)}\n"
             f"انتهت: ✅ {sum(t['result'] == 'WIN' for t in closed)} | ❌ {sum(t['result'] == 'FAIL' for t in closed)}\n"
-            "ℹ️ تنبيه فقط، لم تُنفذ أي صفقة.",
+            + ("ℹ️ الشراء عند افتتاح الجلسة القادمة لو تحقق الشرط." if INV_TRADE_ENABLED else "ℹ️ تنبيه فقط."),
             reply_markup={"inline_keyboard": [[{"text": "خط الإبطال", "callback_data": "invlist:open"}]]},
             disable_notification=True)
         if not ok:
@@ -14755,7 +14764,7 @@ def _inv_chart(sym, df, t):
                     arrowprops={'arrowstyle': '->', 'color': '#facc15'})
     if t['result'] != 'OPEN':
         fail = t['result'] == 'FAIL'
-        mark(t['exit_date'], 'BREAK' if fail else 'HIT', '#f97316' if fail else '#38bdf8', buy == fail)
+        mark(t['exit_date'], 'STOP' if fail else 'HIT', '#f97316' if fail else '#38bdf8', buy == fail)
     lo = min(float(view['low'].min()), line, target)
     hi = max(float(view['high'].max()), line, target)
     ax.set_ylim(lo - (hi - lo) * 0.15, hi + (hi - lo) * 0.15)
@@ -14840,6 +14849,152 @@ def _inv_send_page(page=0, edit_msg_id=None):
     except Exception as e:
         print(f"   ⚠️ inv page: {e}")
 
+# ─────────── دخول وخروج صفقات خط الإبطال (مستقلة عن الطريقة الأساسية) ───────────
+INV_TRADE_ENABLED = True
+INV_SL_PCT = 0.02            # ستوب 2%
+INV_TP_PCT = 0.04            # هدف 4%
+INV_TRAIL_PCT = 0.02         # ترلينج بفارق 2% من أعلى سعر
+INV_MAX_GAP = 0.01           # الفجوة عن إغلاق شمعة اللمس أقل من 1%
+INV_ENTRY_WINDOW_MIN = 5     # الدخول خلال أول 5 دقائق من افتتاح شمعة الإشارة
+INV_ENTRY_FILE = _stable_path(f"invalidation_entries_{MODE_SUFFIX}.json")
+
+def _inv_exit_check(ticker, t, price):
+    entry = float(t.get('entry') or 0)
+    if entry <= 0 or price <= 0 or t.get('_closing_manual') or not _is_regular_market_open():
+        return False
+    if price > float(t.get('trailing_high') or entry):
+        t['trailing_high'] = price
+        t['trailing_active'] = True
+        t['trailing_stop'] = round(price * (1 - INV_TRAIL_PCT), 4)
+        _save_trade_state(ticker)
+    stop = round(max(entry * (1 - INV_SL_PCT), float(t.get('trailing_high') or entry) * (1 - INV_TRAIL_PCT)), 4)
+    if price >= round(entry * (1 + INV_TP_PCT), 4):
+        label = "🎯 TARGET 4%"
+    elif price <= stop:
+        label = "📉 TRAILING 2%" if stop > round(entry * (1 - INV_SL_PCT), 4) else "🛑 STOP 2%"
+    else:
+        return False
+    qty = round(t['qty_remaining'], 8)
+    ok, fq, fp = _sell_market_confirmed(ticker, qty, price, label)
+    if not ok or fq <= 0: return False
+    return _apply_full_exit_result(ticker, t, fq, fp, f"⚪ خط الإبطال | {label}")
+
+def _inv_buy(sig, op, today):
+    """يرسل أمر الشراء ويسجل الصفقة في الصفقات المفتوحة."""
+    sym = sig['sym']
+    notional = max(MIN_NOTIONAL, round(float(NOTIONAL_PER_TRADE), 2))
+    ok, why = _compliance_buy_check(sym, notional, True)
+    if not ok:
+        return why
+    size = {'notional': notional} if USE_FRACTIONAL else {'qty': max(1, int(notional / op))}
+    order = trading.submit_order(MarketOrderRequest(
+        symbol=sym, side=OrderSide.BUY, time_in_force=TimeInForce.DAY, **size))
+    _invalidate_account_cache()
+    o = None
+    for i in range(24):
+        try:
+            o = trading.get_order_by_id(order.id)
+            if _order_status_str(o) in ('filled', 'canceled', 'rejected', 'expired'):
+                break
+            if i == 19:
+                trading.cancel_order_by_id(order.id)
+        except Exception:
+            pass
+        time.sleep(0.5)
+    qty = float(getattr(o, 'filled_qty', 0) or 0)
+    if qty <= 0:
+        _notify_urgent(f"أمر خط الإبطال {sym} لم يتأكد تنفيذه، راجع Alpaca")
+        return "لم يتم الامتلاء"
+    entry = float(o.filled_avg_price or op)
+    tp = round(entry * (1 + INV_TP_PCT), 4)
+    ticket = f"INV-{today:%y%m%d}-{sym}"
+    sector = _resolve_unified_sector(sym)
+    now = datetime.now(ET).isoformat()
+    trade_id = None
+    try:
+        conn = sqlite3.connect(DB_NAME, timeout=10)
+        cur = conn.execute('''INSERT INTO trades_audit
+            (ticker, entry_time, entry_price, target_price, status, alpaca_order_id, ticket,
+             atr_at_entry, qty_original, qty_remaining, bars_held, is_fractional, sector,
+             notional_at_entry, source)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (sym, now, entry, tp, 'OPEN', str(order.id), ticket, 0, qty, qty, 0,
+             1 if qty < 1 else 0, sector, notional, 'invalidation'))
+        trade_id = cur.lastrowid
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"   ⚠️ DB insert {sym}: {e}")
+    with _trades_lock:
+        open_trades[sym] = {
+            'trade_id': trade_id, 'ticket': ticket, 'entry': entry, 'tp': tp, 'atr': 0,
+            'qty_original': qty, 'qty_remaining': qty, 'entry_time': now,
+            'tp_order_id': None, 'order_id': str(order.id), 'bars_held': 0,
+            'trailing_active': False, 'trailing_high': entry,
+            'trailing_stop': round(entry * (1 - INV_SL_PCT), 4),
+            'last_bar_close': entry, 'source': 'invalidation', 'origin': {},
+            'sector': sector, 'notional': notional, '_last_committed_bar_date': None,
+        }
+        _missing_pos_strikes.pop(sym, None)
+    _notify_entry(sym, ticket, entry, qty, tp)
+    return "ok"
+
+def _inv_enter_today(done_syms):
+    now_et = datetime.now(ET)
+    mins = now_et.hour * 60 + now_et.minute - (9 * 60 + 30)
+    today = now_et.date()
+    if not (0 <= mins < INV_ENTRY_WINDOW_MIN) or not _is_regular_market_open(now_et) or not is_trading_day_safe(today):
+        return
+    if _inv_load().get('scanned') != last_completed_trading_date().isoformat():
+        return
+    for sig in _inv_signals():
+        sym = sig['sym']
+        key = f"{today}:{sym}"
+        if key in done_syms or sym in open_trades or _m2s_has_open(sym):
+            continue
+        if _ctl_get() in ('NO_BUY', 'NONE') or _open_total() >= _limit_get('open'):
+            return
+        if datetime.now(ET).hour * 60 + datetime.now(ET).minute - (9 * 60 + 30) >= INV_ENTRY_WINDOW_MIN:
+            return
+        op = _m2s_today_open(sym, today)
+        if op is None:
+            continue                       # الافتتاح لسه ما ظهرش، نعيد المحاولة
+        gap_ok = op > sig['line'] and abs(op / sig['entry'] - 1) < INV_MAX_GAP
+        if gap_ok:
+            px = _get_latest_price(sym)
+            if px is None or px <= sig['line']:
+                continue                   # السعر مش فوق الخط: لا دخول، ونعيد الفحص خلال مهلة الدخول
+        done_syms.add(key)                 # محاولة واحدة فقط، وتتحفظ قبل إرسال الأمر
+        with open(INV_ENTRY_FILE, "w", encoding="utf-8") as f:
+            json.dump(sorted(done_syms)[-2000:], f)
+        if not gap_ok:
+            _unexec_log(sym, f"خط الإبطال: الافتتاح {op:.2f} لا يحقق الشرط (خط {sig['line']:.2f} | إغلاق {sig['entry']:.2f})")
+            continue
+        try:
+            with _trade_lock(sym):
+                why = _inv_buy(sig, op, today)
+            if why != "ok":
+                _unexec_log(sym, f"خط الإبطال: {why}")
+        except Exception as e:
+            _unexec_log(sym, f"خط الإبطال: فشل الشراء {e}")
+
+def start_invalidation_entries():
+    if not (INV_TRADE_ENABLED and INV_WATCH_ENABLED):
+        return
+    try:
+        with open(INV_ENTRY_FILE, "r", encoding="utf-8") as f:
+            done_syms = set(json.load(f))
+    except Exception:
+        done_syms = set()
+    def loop():
+        while True:
+            try:
+                _inv_enter_today(done_syms)
+            except Exception as e:
+                print(f"   ⚠️ inv entry: {e}")
+            time.sleep(5)
+    threading.Thread(target=loop, daemon=True).start()
+
 def start_invalidation_watch():
     if not INV_WATCH_ENABLED:
         return
@@ -14852,7 +15007,8 @@ def start_invalidation_watch():
                 print(f"   ⚠️ inv scan loop: {e}")
             time.sleep(INV_WATCH_POLL_SEC)
     threading.Thread(target=loop, daemon=True).start()
-    print(f"   👁️ Invalidation scanner started (independent | alerts only | {len(_inv_universe())} symbols)")
+    start_invalidation_entries()
+    print(f"   👁️ Invalidation scanner started (independent | auto-buy={INV_TRADE_ENABLED})")
 
 # ─────────── سجل الصفقات غير المنفذة (بدل الرسائل المنفصلة) ───────────
 UNEXEC_FILE = _stable_path(f"unexecuted_trades_{MODE_SUFFIX}.json")
@@ -14909,9 +15065,28 @@ BT_BARS = 500            # حوالي سنتين يومي
 BT_CSV = _stable_path(f"invalidation_backtest_{MODE_SUFFIX}.csv")
 _bt_lock = threading.Lock()
 
+def _inv_simulate(o, h, l, c, j):
+    """خروج على الشموع اليومية: ستوب 2% وهدف 4% وترلينج 2%. لو الستوب والهدف في نفس الشمعة نحسب الستوب."""
+    entry = peak = o[j]
+    tp = entry * (1 + INV_TP_PCT)
+    stop_at = lambda top: max(entry * (1 - INV_SL_PCT), top * (1 - INV_TRAIL_PCT))
+    done = lambda px, x: ('WIN' if px > entry else 'FAIL', px, x)
+    for x in range(j, len(c)):
+        stop = stop_at(peak)
+        if x > j and (o[x] <= stop or o[x] >= tp):
+            return done(o[x], x)                  # فجوة عند الافتتاح
+        if l[x] <= stop:
+            return done(stop, x)
+        if h[x] >= tp:
+            return done(tp, x)
+        peak = max(peak, h[x])
+        if c[x] <= stop_at(peak):                 # قفل تحت الترلينج الجديد
+            return done(stop_at(peak), x)
+    return 'OPEN', c[-1], len(c) - 1
+
 def _bt_run_symbol(sym, df):
-    """شراء فقط: محاولات فاشلة تحت مستوى، اختراق، قمة، لمس الخط من أعلى، والإشارة هي الشمعة التالية.
-    كل المسافات بالـ ATR (مدى الحركة المعتاد للسهم)، بدون أي نسب مئوية."""
+    """شراء فقط: محاولات فاشلة تحت مستوى، اختراق، قمة، لمس الخط من أعلى، والدخول بافتتاح الشمعة التالية.
+    النموذج يقاس بالـ ATR، والدخول والخروج بنفس نسب التداول الفعلي."""
     o, h, l, c = (df[k].astype(float).tolist() for k in ('open', 'high', 'low', 'close'))
     n, w = len(df), BT_PIVOT
     tr = [h[0] - l[0]] + [max(h[x] - l[x], abs(h[x] - c[x - 1]), abs(l[x] - c[x - 1])) for x in range(1, n)]
@@ -14951,26 +15126,26 @@ def _bt_run_symbol(sym, df):
         if entry_i is None:
             i += 1
             continue
-        entry = c[entry_i]
-        target = level + (level - min(l[tries[0]:i + 1]))     # ارتفاع نطاق المحاولات فوق المستوى
-        if target <= entry:
-            i = entry_i + 1
-            continue
-        result, exit_px, k = 'OPEN', c[-1], n - 1
-        for x in range(entry_i + 1, n):
-            if c[x] < level:                      # إغلاق تحت خط الإبطال = فشل
-                result, exit_px, k = 'FAIL', c[x], x
-                break
-            if h[x] >= target:
-                result, exit_px, k = 'WIN', max(o[x], target), x
-                break
+        j = retest + 1                            # شمعة الإشارة
+        pending = j >= n                          # اللمس في آخر شمعة: الإشارة لسه ما بدأتش
+        if pending:
+            entry = c[retest]
+            result, exit_px, k = 'OPEN', c[-1], n - 1
+        else:
+            entry = o[j]
+            if not (entry > level and abs(entry / c[retest] - 1) < INV_MAX_GAP):
+                i = j                             # لم تفتح فوق الخط أو الفجوة كبيرة: لا دخول
+                continue
+            result, exit_px, k = _inv_simulate(o, h, l, c, j)
+        target = entry * (1 + INV_TP_PCT)
         out.append({
             'sym': sym, 'result': result, 'side': 'BUY',
             'tries': [df['d'].iloc[q].isoformat() for q in tries],
             'breakout_date': df['d'].iloc[i], 'retest_date': df['d'].iloc[retest],
             'entry_date': df['d'].iloc[entry_i], 'entry': round(entry, 4), 'line': round(level, 4),
             'line_distance_pct': round((entry - level) / entry * 100, 3),
-            'target': round(target, 4), 'bars_to_result': k - entry_i,
+            'target': round(target, 4), 'bars_to_result': 0 if pending else k - j + 1,
+            'pending': pending, 'signal_date': None if pending else df['d'].iloc[j],
             'exit_date': df['d'].iloc[k], 'exit': round(exit_px, 4),
             'pnl_pct': round((exit_px - entry) / entry * 100, 2)})
         if result == 'OPEN':
@@ -15009,8 +15184,9 @@ def _bt_report(trades):
               ("➖ <b>بدون صافي</b>", [x for x in ranked if net(x) == 0]))
     for title, syms in groups:
         if syms:
-            out += ["", title] + [f"{_bt_line('<b>' + _h(x) + '</b>', by_sym[x])} | الصافي {net(x):+.1f}%"
-                                  for x in syms]
+            shown = syms[-10:][::-1] if 'خاسر' in title else syms[:10]     # أول 10 فقط، والباقي في ملف CSV
+            out += ["", f"{title} ({len(syms)})"] + [
+                f"{_bt_line('<b>' + _h(x) + '</b>', by_sym[x])} | الصافي {net(x):+.1f}%" for x in shown]
     return out
 
 def _bt_run():
@@ -15018,29 +15194,23 @@ def _bt_run():
         send_telegram("🧪 الباك تست شغال بالفعل، استنى النتيجة.", disable_notification=True)
         return
     try:
-        with _ready_vault_lock:
-            syms = {r['sym'] for r in _ready_vault['records'].values()}
-        syms = sorted(s for s in syms | set(FULL_WATCHLIST) if not _is_crypto(s))
-        send_telegram(f"🧪 بدأ باك تست خط الإبطال على {len(syms)} رمز، النتيجة هتوصلك لما يخلص.",
+        syms = _inv_universe()
+        send_telegram(f"🧪 بدأ باك تست خط الإبطال على السوق كله ({len(syms)} رمز)، النتيجة هتوصلك لما يخلص.",
                       disable_notification=True)
         trades, failed = [], 0
-        done = last_completed_trading_date()
-        for sym in syms:
+        for sym, df in _inv_batches(syms):
             try:
-                df = _fetch_yfinance_bars(sym, n_bars=BT_BARS)
                 if df is None or df.empty:
                     failed += 1
                     continue
-                df = df.sort_values('timestamp').reset_index(drop=True)
-                df['d'] = [_rv_bar_date(x, False) for x in df['timestamp']]
-                trades += _bt_run_symbol(sym, df[df['d'] <= done].reset_index(drop=True))
+                trades += [t for t in _bt_run_symbol(sym, df) if not t['pending']]
             except Exception as e:
                 failed += 1
                 print(f"   ⚠️ backtest {sym}: {e}")
-            time.sleep(0.3)             # حتى لا نضغط على مصدر البيانات
         dist = sorted(r['line_distance_pct'] for r in trades)
         out = [f"🧪 <b>نتيجة باك تست خط الإبطال</b>",
-               f"محاولات ≥ {BT_MIN_TRIES} ثم اختراق ثم قمة ثم لمس الخط، والدخول بإغلاق شمعة اللمس | شراء فقط",
+               f"محاولات ≥ {BT_MIN_TRIES} ثم اختراق ثم قمة ثم لمس الخط، والدخول بافتتاح الشمعة التالية فوق الخط (فجوة أقل من 1%)\n"
+               f"ستوب 2% | هدف 4% | ترلينج 2%",
                f"الرموز: {len(syms) - failed} من {len(syms)}", ""]
         out += _bt_report(trades)
         if dist:
