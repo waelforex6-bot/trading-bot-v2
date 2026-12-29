@@ -2494,6 +2494,11 @@ def start_telegram_listener():
                             _chart_handle_callback(cq, data)
                             continue
 
+                        if data.startswith("inv:"):
+                            _tg_answer_callback(cq.get("id"), "جاري جلب الشموع...")
+                            threading.Thread(target=_inv_show, args=(data,), daemon=True).start()
+                            continue
+
                         if data.startswith("ctl:"):
                             _ctl_handle_callback(cq, data)
                             continue
@@ -14572,6 +14577,214 @@ def _why_report(sym):
         print(f"   ⚠️ why {sym}: {e}")
         send_telegram(f"⚠️ تعذّر تقرير {_h(sym)}: {_h(e)}")
 
+# ─────────── متابعة استعادة خط الإبطال (تنبيه فقط: لا يشتري ولا يبيع ولا يغيّر أي شرط) ───────────
+INV_WATCH_ENABLED = True
+INV_WATCH_DAYS = 30            # مدة متابعة الإشارة من تاريخ شمعتها
+INV_WATCH_POLL_SEC = 900       # الفحص كل 15 دقيقة (على الشموع اليومية المكتملة فقط)
+INV_FULL_BODY = False          # False = الإغلاق فوق الخط | True = الجسم كله (الافتتاح والإغلاق) فوق الخط
+INV_ALERT_MAX_AGE_DAYS = 4     # الأقدم من ذلك يُسجل في القائمة بدون رسالة
+INV_WATCH_FILE = _stable_path(f"invalidation_watch_{MODE_SUFFIX}.json")
+
+def _inv_line(df, sig_date, is_crypto):
+    """خط الإبطال بنفس حساب الشارت، من الشموع حتى شمعة الإشارة (حتى لا يتحرك الخط مع الكسر)."""
+    past = df[df['d'] <= sig_date].reset_index(drop=True)
+    if len(past) < 60 or past['d'].iloc[-1] != sig_date:
+        return None
+    px = float(past['close'].iloc[-1])
+    under = [z for z in _lv_zones_from_df(past, is_crypto) if z['high'] < px]
+    near = max(under, key=lambda z: z['high']) if under else None
+    _, _, deep = _chart_zones(past.tail(CHART_BARS), px,
+                              (near['low'], near['high']) if near else None)
+    return float(deep) if deep is not None else None
+
+def _inv_find_reclaim(df, sig_date, line):
+    """(تاريخ الكسر، أول شمعة بعده جسمها فوق الخط). الكسر = إغلاق تحت الخط (الذيل وحده لا يُحسب)."""
+    broke = None
+    for _, c in df[df['d'] > sig_date].iterrows():
+        close, op = float(c['close']), float(c['open'])
+        if broke is None:
+            if close < line:
+                broke = c['d']
+        elif (min(op, close) if INV_FULL_BODY else close) > line:
+            return broke, c
+    return broke, None
+
+def _inv_watch_tick(state):
+    with _ready_vault_lock:   # قراءة فقط من الخزنة
+        recs = [(k, dict(r)) for k, r in _ready_vault['records'].items()]
+    today = datetime.now(ET).date()
+    dirty = False
+    for key, r in recs:
+        try:
+            item = state.get(key) or {}
+            if item.get('reclaim_date') and item.get('notified'):
+                continue          # أول شمعة فقط: أي إغلاق لاحق فوق الخط يتم تجاهله
+            sym, sig = r['sym'], _parse_date(r['signal_bar_date'])
+            if sig is None or (today - sig).days > INV_WATCH_DAYS:
+                continue
+            crypto = _is_crypto(sym)
+            df = _fetch_yfinance_bars(sym, n_bars=LEVELS_FETCH_BARS)
+            if df is None or df.empty:
+                continue
+            df = df.sort_values('timestamp').reset_index(drop=True)
+            df['d'] = [_rv_bar_date(x, crypto) for x in df['timestamp']]
+            df = df[df['d'] <= (last_completed_crypto_date() if crypto else last_completed_trading_date())]
+            row = df[df['d'] == sig]
+            if row.empty:
+                continue
+            ref = float(row['close'].iloc[-1])
+            # الخط يُحسب مرة واحدة ويُثبت، ويُعاد حسابه فقط لو تغيرت الأسعار التاريخية (تقسيم سهم)
+            if not item.get('line') or abs(ref / item['ref'] - 1) > 0.005:
+                line = _inv_line(df, sig, crypto)
+                if line is None:
+                    continue
+                item = {'sym': sym, 'signal_bar_date': r['signal_bar_date'], 'line': line, 'ref': ref}
+                state[key] = item
+                dirty = True
+            broke, c = _inv_find_reclaim(df, sig, item['line'])
+            if broke is not None and not item.get('break_date'):
+                item['break_date'] = broke.isoformat()
+                dirty = True
+            if c is None:
+                continue
+            day = c['d'].isoformat()
+            item.update(reclaim_date=day, reclaim_close=round(float(c['close']), 4))
+            dirty = True
+            dup = any(k != key and v.get('sym') == sym and v.get('reclaim_date') == day and v.get('notified')
+                      for k, v in state.items())
+            if dup or (today - c['d']).days > INV_ALERT_MAX_AGE_DAYS:
+                item['notified'] = True
+                continue
+            print(f"   👁️ INV {sym}: reclaim {day} close={item['reclaim_close']} line={item['line']:.2f}")
+            item['notified'] = bool(send_telegram(
+                f"👁️ <b>تنبيه متابعة: أول إغلاق فوق خط الإبطال بعد الكسر</b>\n"
+                f"السهم: <b>{_h(sym)}</b> | إشارة {r['signal_bar_date']}\n"
+                f"خط الإبطال: {item['line']:.2f} | الكسر: {item['break_date']}\n"
+                f"شمعة الاستعادة: {day} | الإغلاق: {item['reclaim_close']:.2f}\n"
+                "ℹ️ للمتابعة فقط، لم يتم تنفيذ أي صفقة.",
+                reply_markup={"inline_keyboard": [[{"text": "خط الإبطال", "callback_data":
+                    f"inv:{sym}:{r['signal_bar_date']}:{item['line']:.4f}:{item['break_date']}"}]]}))
+        except Exception as e:
+            print(f"   ⚠️ inv watch {key}: {e}")
+    if dirty:
+        tmp = INV_WATCH_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, INV_WATCH_FILE)
+
+def _inv_view_data(sym, line, break_date):
+    """(كل الشموع المكتملة، الشموع التي أغلقت فوق الخط بعد الكسر) للعرض فقط."""
+    crypto = _is_crypto(sym)
+    df = _fetch_yfinance_bars(sym, n_bars=LEVELS_FETCH_BARS)
+    if df is None or df.empty:
+        return None, None
+    df = df.sort_values('timestamp').reset_index(drop=True)
+    df['d'] = [_rv_bar_date(x, crypto) for x in df['timestamp']]
+    done = last_completed_crypto_date() if crypto else last_completed_trading_date()
+    df = df[df['d'] <= done].reset_index(drop=True)
+    after = df[df['d'] > break_date]
+    low = after[['open', 'close']].min(axis=1) if INV_FULL_BODY else after['close']
+    return df, after[low > line]
+
+def _inv_chart(sym, df, above, sig_date, line, break_date):
+    """يرسم الشارت بنفس شكل شارت الخزنة ويرجع مسار الصورة، أو None."""
+    if not MATPLOTLIB_OK:
+        return None
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+    since_sig = int((df['d'] >= sig_date).sum())
+    view = df.tail(max(CHART_BARS, since_sig + 10)).reset_index(drop=True)
+    n = len(view)
+    fig = Figure(figsize=(10, 6), facecolor='#0b1120')
+    ax = fig.add_axes([0.05, 0.09, 0.76, 0.84], facecolor='#111827')
+    for i, r in view.iterrows():
+        col = '#22c55e' if r['close'] >= r['open'] else '#ef4444'
+        ax.vlines(i, r['low'], r['high'], color=col, linewidth=1)
+        ax.add_patch(Rectangle((i - 0.35, min(r['open'], r['close'])), 0.7,
+                               max(abs(r['close'] - r['open']), line * 0.0005),
+                               facecolor=col, edgecolor=col))
+    lo_y, hi_y = min(float(view['low'].min()), line), max(float(view['high'].max()), line)
+    span = (hi_y - lo_y) or line * 0.02
+
+    def mark(d, text, col):
+        for i in view.index[view['d'] == d]:
+            ax.annotate(text, (i, view['low'].iloc[i]), xytext=(0, -20), textcoords='offset points',
+                        ha='center', color=col, fontsize=8, fontweight='bold',
+                        arrowprops={'arrowstyle': '->', 'color': col})
+
+    ax.axhline(line, color='#e2e8f0', linestyle='--', linewidth=1.2)
+    hits = view.index[view['d'].isin(set(above['d']))]
+    ax.plot(list(hits), [view['high'].iloc[i] + span * 0.025 for i in hits], linestyle='none',
+            marker='o', markersize=4, color='#60a5fa')
+    mark(sig_date, 'READY', '#facc15')
+    mark(break_date, 'BREAK', '#f97316')
+    if len(above):
+        mark(above['d'].iloc[0], 'FIRST ABOVE', '#60a5fa')
+    ax.text(1.008, line, f"INVALIDATION {line:.2f}", transform=ax.get_yaxis_transform(),
+            color='#e2e8f0', fontsize=8, va='center')
+    ax.set_ylim(lo_y - span * 0.14, hi_y + span * 0.08)
+    ax.set_xlim(-1, n)
+    ticks = list(range(0, n, max(1, n // 7)))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([view['d'].iloc[i].strftime('%d %b') for i in ticks])
+    ax.tick_params(colors='#94a3b8', labelsize=8)
+    ax.grid(alpha=0.12)
+    ax.set_title(f"{sym}  1D  (dot = close above invalidation after break)", color='#f8fafc')
+    out = _stable_path(f"inv_chart_{sym.replace('/', '')}.png")
+    _save_fig_atomic(fig, out)
+    return out
+
+def _inv_show(data):
+    try:
+        _, sym, sig, line, broke = data.split(":")
+        line, sig_date, break_date = float(line), _parse_date(sig), _parse_date(broke)
+        df, above = _inv_view_data(sym, line, break_date)
+        if df is None or df.empty:
+            send_telegram(f"⚠️ {_h(sym)}: تعذّر جلب الشموع", disable_notification=True)
+            return
+        def row(c):
+            return f"• {c['d']} | فتح {c['open']:.2f} | إغلاق {c['close']:.2f}"
+        rows = [row(c) for _, c in above.iterrows()]
+        last = df.iloc[-1]
+        over = (min(last['open'], last['close']) if INV_FULL_BODY else last['close']) > line
+        head = [f"📈 <b>{_h(sym)}</b> | خط الإبطال: <b>{line:.2f}</b>",
+                f"🟡 الإشارة {sig} | 🟧 الكسر {broke}",
+                f"آخر شمعة: {'✅ الشرط متحقق (فوق الخط)' if over else '❌ الشرط غير متحقق (ليست فوق الخط)'}",
+                row(last),
+                f"<b>أغلقت فوق الخط بعد الكسر: {len(rows)}</b>"]
+        # شرح الصورة في تيليجرام محدود الطول: نضع أول شمعة وأحدث 8، والباقي في رسالة تالية
+        short = rows if len(rows) <= 9 else [rows[0], "..."] + rows[-8:]
+        with _chart_lock:
+            path = _inv_chart(sym, df, above, sig_date, line, break_date)
+            sent = bool(path) and _send_telegram_photo(path, "\n".join(head + short))[0]
+        if not sent:
+            _send_long_telegram(head + rows, disable_notification=True)
+        elif len(rows) > 9:
+            _send_long_telegram([f"<b>{_h(sym)}: كل الشموع فوق الخط</b>"] + rows, disable_notification=True)
+    except Exception as e:
+        print(f"   ⚠️ inv show: {e}")
+
+def start_invalidation_watch():
+    if not (INV_WATCH_ENABLED and READY_VAULT_ENABLED):
+        return
+    state = {}
+    try:
+        if os.path.exists(INV_WATCH_FILE):
+            with open(INV_WATCH_FILE, "r", encoding="utf-8") as f:
+                state = json.load(f)
+    except Exception as e:
+        print(f"   ⚠️ inv watch load: {e}")
+        return                 # لا نكتب فوق قائمة تعذرت قراءتها
+    def loop():
+        while True:
+            try:
+                _inv_watch_tick(state)
+            except Exception as e:
+                print(f"   ⚠️ inv watch loop: {e}")
+            time.sleep(INV_WATCH_POLL_SEC)
+    threading.Thread(target=loop, daemon=True).start()
+    print(f"   👁️ Invalidation watch started (alerts only | file={os.path.basename(INV_WATCH_FILE)})")
+
 def main():
     print("=" * 50)
     print(f"🚀 بدأ v019.29-dip-entry {MODE_TAG}")
@@ -14604,6 +14817,7 @@ def main():
     start_scanner_scheduler(interval_sec=SCANNER_INTERVAL_SEC)
     start_ready_vault()
     _m2s_start()
+    start_invalidation_watch()
     print(f"   ✅ جاهز {MODE_TAG}  open={len(open_trades)}/{_cap_txt()} hot_watch={len(watchlist)} confluence={len(bounce_watchlist)}")
     try:
         while True:
