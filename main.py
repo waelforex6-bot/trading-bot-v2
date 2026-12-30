@@ -1982,6 +1982,8 @@ def _build_pinned_tab_keyboard(active_tab="main", cand_items=None, open_items=No
     rows.append([{"text": "📭 الصفقات اللي ما اتنفذت", "callback_data": "unexec:open"}])
     rows.append([{"text": "📋 ليه ما دخلش؟ (شراء وبيع)", "callback_data": "rvault:m2"}])
     rows.append([{"text": f"🎛️ التحكم: {_CTL_NAMES[_ctl_get()]}", "callback_data": "ctl:menu"}])
+    rows.append(_method_button('main'))
+    rows.append(_method_button('inv'))
     rows.append([
         {"text": "🏦 كشف Alpaca الرسمي (5)", "callback_data": "alpaca_stmt"},
     ])
@@ -2521,6 +2523,10 @@ def start_telegram_listener():
                             mid = (cq.get("message") or {}).get("message_id") if arg.isdigit() else None
                             threading.Thread(target=_inv_send_page, daemon=True,
                                              args=(int(arg) if arg.isdigit() else 0, mid)).start()
+                            continue
+
+                        if data.startswith("mtd:"):
+                            _method_handle_callback(cq, data)
                             continue
 
                         if data.startswith("ctl:"):
@@ -6367,6 +6373,30 @@ _CTL_KV = 'entry_control_mode'
 _CTL_NAMES = {'ALL': 'الاعتيادي (شراء وبيع)', 'NO_BUY': 'الشراء متوقف',
               'NO_SHORT': 'البيع متوقف', 'NONE': 'الاثنين متوقفين'}
 _ctl_mode = None
+
+# ─────────── تشغيل / إغلاق كل طريقة على حدة (الافتراضي: الاثنتان شغالتان) ───────────
+_METHODS = {'main': ('ctl_method_main_on', 'الطريقة الأساسية (شراء وبيع)'),
+            'inv': ('ctl_method_inv_on', 'طريقة خط الإبطال (الثانية)')}
+
+def _method_on(name):
+    return _kv_get(_METHODS[name][0]) != '0'      # مفيش قيمة محفوظة = شغالة
+
+def _method_button(name):
+    title = _METHODS[name][1]
+    text = f"🟢 {title}: شغالة | اضغط للإغلاق" if _method_on(name) else f"🔴 {title}: مغلقة | اضغط للتشغيل"
+    return [{"text": text, "callback_data": f"mtd:{name}:{0 if _method_on(name) else 1}"}]
+
+def _method_handle_callback(cq, data):
+    if not _is_tg_admin(cq):
+        _tg_answer_callback(cq.get("id"), "التحكم للمشرف فقط", show_alert=True)
+        return
+    _, name, value = data.split(":")
+    _kv_set(_METHODS[name][0], value)
+    title = _METHODS[name][1]
+    state = "شغالة" if _method_on(name) else "مغلقة: لن تفتح أي صفقة جديدة"
+    _tg_answer_callback(cq.get("id"), f"{title}: {state}")
+    send_telegram(f"🎛️ <b>{title}</b> {state}\nالصفقات المفتوحة تستمر إدارتها بالستوب والهدف.",
+                  reply_markup={"inline_keyboard": [_method_button('main'), _method_button('inv')]})
 
 def _ctl_get():
     global _ctl_mode
@@ -10521,6 +10551,8 @@ def execute_paper_trade(ticker, entry_estimate, tp_estimate, sentiment,
                         atr_at_entry=None, ticket=None):
     is_crypto = _is_crypto(ticker)
     now_et = datetime.now(ET)
+    if not _method_on('main'):
+        return (False, "temporary: الطريقة الأساسية مغلقة من زر التحكم", None)
     if _m2s_has_open(ticker):
         return (False, "temporary: يوجد بيع مفتوح على السهم (الطريقة 2)", None)
     if _open_total() >= _limit_get('open'):
@@ -13724,6 +13756,8 @@ def _m2s_enter(data, key, sym):
     def skip(why):
         data[key] = {'sym': sym, 'state': 'SKIPPED', 'reason': why}
         _m2s_msg(f"{sym}: لم يدخل ({why})")
+    if not _method_on('main'):
+        return skip("الطريقة الأساسية مغلقة من زر التحكم")
     if _ctl_get() in ('NO_SHORT', 'NONE'):
         return skip("البيع متوقف من زر التحكم")
     acct = trading.get_account()
@@ -14814,7 +14848,7 @@ def _inv_signals():
     """إشارات الماسح، الأحدث أولاً."""
     info = _inv_load()                # بس اللي آخر شمعة منتهية فيه هي اللي لمست الخط
     return sorted((t for t in info.get('signals', {}).values() if t['entry_date'] == info.get('scanned')),
-                  key=lambda t: t['sym'])
+                  key=lambda t: (t['entry'] / t['line'] - 1, t['sym']))   # الأقرب للخط أولاً
 
 def _inv_build_page(page=0):
     recs, info = _inv_signals(), _inv_load()
@@ -14855,7 +14889,7 @@ INV_SL_PCT = 0.02            # ستوب 2%
 INV_TP_PCT = 0.04            # هدف 4%
 INV_TRAIL_PCT = 0.02         # ترلينج بفارق 2% من أعلى سعر
 INV_MAX_GAP = 0.01           # الفجوة عن إغلاق شمعة اللمس أقل من 1%
-INV_ENTRY_WINDOW_MIN = 5     # الدخول خلال أول 5 دقائق من افتتاح شمعة الإشارة
+INV_ENTRY_WINDOW_MIN = 30    # الدخول خلال أول 30 دقيقة من افتتاح شمعة الإشارة
 INV_ENTRY_FILE = _stable_path(f"invalidation_entries_{MODE_SUFFIX}.json")
 
 def _inv_exit_check(ticker, t, price):
@@ -14939,6 +14973,24 @@ def _inv_buy(sig, op, today):
     _notify_entry(sym, ticket, entry, qty, tp)
     return "ok"
 
+_inv_noted = set()
+
+def _inv_note(sym, key, why):
+    """يسجل سبب الانتظار مرة واحدة في صفحة الصفقات غير المنفذة بدل التخطي في صمت."""
+    if (key, why) not in _inv_noted:
+        _inv_noted.add((key, why))
+        _unexec_log(sym, f"خط الإبطال: {why} (هيعيد المحاولة خلال المهلة)")
+
+def _inv_yf_open(sym, today):
+    """احتياطي: افتتاح اليوم من Yahoo لو Alpaca ما رجعهوش."""
+    try:
+        df = yf.Ticker(_yf_symbol(sym)).history(period="1d", interval="1d", auto_adjust=False)
+        if df is not None and not df.empty and df.index[-1].date() == today and float(df['Open'].iloc[-1]) > 0:
+            return float(df['Open'].iloc[-1])
+    except Exception as e:
+        print(f"   ⚠️ inv open {sym}: {e}")
+    return None
+
 def _inv_enter_today(done_syms):
     now_et = datetime.now(ET)
     mins = now_et.hour * 60 + now_et.minute - (9 * 60 + 30)
@@ -14947,23 +14999,39 @@ def _inv_enter_today(done_syms):
         return
     if _inv_load().get('scanned') != last_completed_trading_date().isoformat():
         return
+    cands = []
     for sig in _inv_signals():
         sym = sig['sym']
         key = f"{today}:{sym}"
-        if key in done_syms or sym in open_trades or _m2s_has_open(sym):
+        if key in done_syms:
             continue
-        if _ctl_get() in ('NO_BUY', 'NONE') or _open_total() >= _limit_get('open'):
-            return
+        if sym in open_trades or _m2s_has_open(sym):
+            _inv_note(sym, key, "فيه صفقة مفتوحة على السهم")
+            continue
+        op = _m2s_today_open(sym, today) or _inv_yf_open(sym, today)
+        if op is None:
+            _inv_note(sym, key, "سعر الافتتاح غير متاح")
+            continue
+        cands.append((op / sig['line'] - 1, sym, key, sig, op))
+    # الأقرب للخط من فوق يدخل الأول، واللي تحت الخط في الآخر
+    for dist, sym, key, sig, op in sorted(cands, key=lambda x: (x[0] < 0, x[0], x[1])):
+        if not _method_on('inv'):
+            _inv_note(sym, key, "طريقة خط الإبطال مغلقة من زر التحكم")
+            continue
+        if _ctl_get() in ('NO_BUY', 'NONE'):
+            _inv_note(sym, key, "زرار إيقاف الشراء مفعل")
+            continue
+        if _open_total() >= _limit_get('open'):
+            _inv_note(sym, key, "وصلت للحد الأقصى للصفقات المفتوحة")
+            continue
         if datetime.now(ET).hour * 60 + datetime.now(ET).minute - (9 * 60 + 30) >= INV_ENTRY_WINDOW_MIN:
             return
-        op = _m2s_today_open(sym, today)
-        if op is None:
-            continue                       # الافتتاح لسه ما ظهرش، نعيد المحاولة
         gap_ok = op > sig['line'] and abs(op / sig['entry'] - 1) < INV_MAX_GAP
         if gap_ok:
             px = _get_latest_price(sym)
             if px is None or px <= sig['line']:
-                continue                   # السعر مش فوق الخط: لا دخول، ونعيد الفحص خلال مهلة الدخول
+                _inv_note(sym, key, "السعر الحالي غير متاح" if px is None else "السعر الحالي تحت أو على الخط")
+                continue                   # نعيد الفحص خلال مهلة الدخول
         done_syms.add(key)                 # محاولة واحدة فقط، وتتحفظ قبل إرسال الأمر
         with open(INV_ENTRY_FILE, "w", encoding="utf-8") as f:
             json.dump(sorted(done_syms)[-2000:], f)
