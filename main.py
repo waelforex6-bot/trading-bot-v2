@@ -14655,7 +14655,7 @@ INV_WATCH_POLL_SEC = 900       # يتأكد كل 15 دقيقة من وجود ش�
 INV_KEEP_DAYS = 10             # مدة بقاء الإشارة المنتهية في القائمة
 INV_SCAN_BARS = 500
 INV_BATCH = 100
-INV_SCAN_FILE = _stable_path(f"invalidation_retest5_{MODE_SUFFIX}.json")
+INV_SCAN_FILE = _stable_path(f"invalidation_retest6_{MODE_SUFFIX}.json")
 _INV_STATUS = {'OPEN': '⏳ قائمة', 'WIN': '✅ حققت الهدف', 'FAIL': '❌ خرجت بخسارة'}
 
 def _inv_universe():
@@ -14789,6 +14789,7 @@ def _inv_chart(sym, df, t):
     for num, day in enumerate(t['tries'], 1):
         mark(day, f"TRY {num}", '#f472b6', False)
     mark(t['breakout_date'], 'BREAKOUT', '#a78bfa', False)
+    mark(t['top_date'], 'TOP', '#38bdf8', False)
     mark(t['retest_date'], 'TOUCH', '#22c55e', True)
     for i in view.index[view['d'] == _parse_date(t['retest_date'])]:    # السهم الأصفر على الشمعة التالية
         nxt = i + 1
@@ -15129,6 +15130,8 @@ BT_PIVOT = 2             # القمة = أعلى من شمعتين قبلها و
 BT_MIN_TRIES = 2         # أقل عدد محاولات فاشلة قبل الاختراق
 BT_TOL_ATR = 0.25        # تقارب القمم = ربع متوسط المدى (ATR)
 BT_PEAK_ATR = 1.0        # أقل ارتفاع للقمة فوق الخط بعد الاختراق
+BT_PEAK_PCT = 0.05       # والقمة لازم تكون أعلى من الخط بـ 5% على الأقل (نزول حقيقي من قمة)
+BT_PEAK_GAP = 2          # أقل عدد شموع بين القمة وشمعة اللمس
 BT_BARS = 500            # حوالي سنتين يومي
 BT_CSV = _stable_path(f"invalidation_backtest_{MODE_SUFFIX}.csv")
 _bt_lock = threading.Lock()
@@ -15187,7 +15190,9 @@ def _bt_run_symbol(sym, df):
             if c[x] < level:                      # قفل تحت المستوى = الاختبار فشل
                 break
             # لازم قمة مؤكدة بعد الاختراق، وبعدها السعر ينزل يلمس الخط
-            peaked = any(i < p <= x - w and h[p] >= level + BT_PEAK_ATR * atr for p in peaks)
+            top = max(range(i, x), key=lambda k: h[k])      # أعلى قمة من الاختراق (شاملة شمعته)
+            peaked = (x - top >= BT_PEAK_GAP
+                      and h[top] >= level + max(BT_PEAK_ATR * atr, BT_PEAK_PCT * level))
             if peaked and l[x] <= level:
                 retest = entry_i = x              # التنبيه عند إغلاق شمعة اللمس، والإشارة هي الشمعة التالية
                 break
@@ -15213,7 +15218,7 @@ def _bt_run_symbol(sym, df):
             'entry_date': df['d'].iloc[entry_i], 'entry': round(entry, 4), 'line': round(level, 4),
             'line_distance_pct': round((entry - level) / entry * 100, 3),
             'target': round(target, 4), 'bars_to_result': 0 if pending else k - j + 1,
-            'pending': pending, 'signal_date': None if pending else df['d'].iloc[j],
+            'pending': pending, 'top_date': df['d'].iloc[max(range(i, retest), key=lambda k: h[k])], 'signal_date': None if pending else df['d'].iloc[j],
             'exit_date': df['d'].iloc[k], 'exit': round(exit_px, 4),
             'pnl_pct': round((exit_px - entry) / entry * 100, 2)})
         if result == 'OPEN':
