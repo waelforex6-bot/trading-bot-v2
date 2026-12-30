@@ -14655,7 +14655,7 @@ INV_WATCH_POLL_SEC = 900       # يتأكد كل 15 دقيقة من وجود ش�
 INV_KEEP_DAYS = 10             # مدة بقاء الإشارة المنتهية في القائمة
 INV_SCAN_BARS = 500
 INV_BATCH = 100
-INV_SCAN_FILE = _stable_path(f"invalidation_retest6_{MODE_SUFFIX}.json")
+INV_SCAN_FILE = _stable_path(f"invalidation_retest8_{MODE_SUFFIX}.json")
 _INV_STATUS = {'OPEN': '⏳ قائمة', 'WIN': '✅ حققت الهدف', 'FAIL': '❌ خرجت بخسارة'}
 
 def _inv_universe():
@@ -15131,6 +15131,8 @@ BT_MIN_TRIES = 2         # أقل عدد محاولات فاشلة قبل الا
 BT_TOL_ATR = 0.25        # تقارب القمم = ربع متوسط المدى (ATR)
 BT_PEAK_ATR = 1.0        # أقل ارتفاع للقمة فوق الخط بعد الاختراق
 BT_PEAK_PCT = 0.05       # والقمة لازم تكون أعلى من الخط بـ 5% على الأقل (نزول حقيقي من قمة)
+BT_TOP_LOOKBACK = 120    # القمة لازم تكون أعلى سعر في آخر 120 شمعة (حوالي 6 شهور)
+BT_BOUNCE_ATR = 1.0      # ارتداد الإغلاق بمقدار 1 ATR بعد القمة = النزول مش مباشر
 BT_PEAK_GAP = 2          # أقل عدد شموع بين القمة وشمعة اللمس
 BT_BARS = 500            # حوالي سنتين يومي
 BT_CSV = _stable_path(f"invalidation_backtest_{MODE_SUFFIX}.csv")
@@ -15192,8 +15194,12 @@ def _bt_run_symbol(sym, df):
             # لازم قمة مؤكدة بعد الاختراق، وبعدها السعر ينزل يلمس الخط
             top = max(range(i, x), key=lambda k: h[k])      # أعلى قمة من الاختراق (شاملة شمعته)
             peaked = (x - top >= BT_PEAK_GAP
+                      and h[top] >= max(h[max(0, top - BT_TOP_LOOKBACK):top + 1])   # قمة حقيقية مش ارتداد
                       and h[top] >= level + max(BT_PEAK_ATR * atr, BT_PEAK_PCT * level))
-            if peaked and l[x] <= level:
+            # نزول مباشر: مفيش لمسة قبلها ولا ارتداد في النص من بعد القمة
+            direct = all(l[k] > level and c[k] - min(c[top:k]) < BT_BOUNCE_ATR * atr
+                         for k in range(top + 1, x))
+            if peaked and direct and l[x] <= level:
                 retest = entry_i = x              # التنبيه عند إغلاق شمعة اللمس، والإشارة هي الشمعة التالية
                 break
         if entry_i is None:
