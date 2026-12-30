@@ -14655,7 +14655,7 @@ INV_WATCH_POLL_SEC = 900       # يتأكد كل 15 دقيقة من وجود ش�
 INV_KEEP_DAYS = 10             # مدة بقاء الإشارة المنتهية في القائمة
 INV_SCAN_BARS = 500
 INV_BATCH = 100
-INV_SCAN_FILE = _stable_path(f"invalidation_retest8_{MODE_SUFFIX}.json")
+INV_SCAN_FILE = _stable_path(f"invalidation_retest9_{MODE_SUFFIX}.json")
 _INV_STATUS = {'OPEN': '⏳ قائمة', 'WIN': '✅ حققت الهدف', 'FAIL': '❌ خرجت بخسارة'}
 
 def _inv_universe():
@@ -15127,7 +15127,7 @@ def _unexec_send_page(page=0, edit_msg_id=None):
 
 # ─────────── باك تست خط الإبطال (محاكاة فقط: لا يرسل أوامر ولا يلمس الصفقات أو الخزنة) ───────────
 BT_PIVOT = 2             # القمة = أعلى من شمعتين قبلها وشمعتين بعدها
-BT_MIN_TRIES = 2         # أقل عدد محاولات فاشلة قبل الاختراق
+BT_MIN_TRIES = 3         # الخط لازم يتختبر 3 مرات أو أكتر قبل الاختراق
 BT_TOL_ATR = 0.25        # تقارب القمم = ربع متوسط المدى (ATR)
 BT_PEAK_ATR = 1.0        # أقل ارتفاع للقمة فوق الخط بعد الاختراق
 BT_PEAK_PCT = 0.05       # والقمة لازم تكون أعلى من الخط بـ 5% على الأقل (نزول حقيقي من قمة)
@@ -15175,10 +15175,8 @@ def _bt_run_symbol(sym, df):
             level = h[p]
             if not (c[i - 1] <= level < c[i]):
                 continue
-            tries = []
-            for q in ps:
-                if level - tol <= h[q] <= level and (not tries or q - tries[-1] > w):
-                    tries.append(q)
+            # كل شمعة وصلت للخط تتحسب اختبار، حتى الشموع المتجاورة
+            tries = [q for q in range(floor, i) if level - tol <= h[q] <= level]
             if len(tries) < BT_MIN_TRIES or max(c[tries[0]:i]) > level:
                 continue
             if best is None or (len(tries), level) > (len(best[1]), best[0]):
