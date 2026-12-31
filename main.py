@@ -14745,7 +14745,7 @@ def _inv_scan(state):
             f"⚪ <b>ماسح خط الإبطال</b> | {done}\n"
             f"إشارات شراء جديدة: {len(new)}\n"
             f"انتهت: ✅ {sum(t['result'] == 'WIN' for t in closed)} | ❌ {sum(t['result'] == 'FAIL' for t in closed)}\n"
-            + ("ℹ️ الشراء عند افتتاح الجلسة القادمة لو تحقق الشرط." if INV_TRADE_ENABLED else "ℹ️ تنبيه فقط."),
+            + ("ℹ️ الشراء في الجلسة القادمة من 5 بتوقيت القاهرة لو تحقق الشرط." if INV_TRADE_ENABLED else "ℹ️ تنبيه فقط."),
             reply_markup={"inline_keyboard": [[{"text": "خط الإبطال", "callback_data": "invlist:open"}]]},
             disable_notification=True)
         if not ok:
@@ -14890,7 +14890,8 @@ INV_SL_PCT = 0.02            # ستوب 2%
 INV_TP_PCT = 0.04            # هدف 4%
 INV_TRAIL_PCT = 0.02         # ترلينج بفارق 2% من أعلى سعر
 INV_MAX_GAP = 0.01           # الفجوة عن إغلاق شمعة اللمس أقل من 1%
-INV_ENTRY_WINDOW_MIN = 30    # الدخول خلال أول 30 دقيقة من افتتاح شمعة الإشارة
+INV_EARLY_MIN = 15           # بعد أول ربع ساعة (4:45 القاهرة): دخول مبكر لو السهم طالع عن الافتتاح
+INV_ENTRY_START_MIN = 30     # الدخول يبدأ 10:00 نيويورك (5 بتوقيت القاهرة) ويستمر لحد الإغلاق
 INV_ENTRY_FILE = _stable_path(f"invalidation_entries_{MODE_SUFFIX}.json")
 
 def _inv_exit_check(ticker, t, price):
@@ -14992,14 +14993,23 @@ def _inv_yf_open(sym, today):
         print(f"   ⚠️ inv open {sym}: {e}")
     return None
 
+_inv_opens = {}
+
 def _inv_enter_today(done_syms):
+    """من 10:00 نيويورك (5 بتوقيت القاهرة) لحد الإغلاق: شراء لو السعر فوق الخط والستوب تحته."""
     now_et = datetime.now(ET)
     mins = now_et.hour * 60 + now_et.minute - (9 * 60 + 30)
     today = now_et.date()
-    if not (0 <= mins < INV_ENTRY_WINDOW_MIN) or not _is_regular_market_open(now_et) or not is_trading_day_safe(today):
+    if mins < INV_EARLY_MIN or not _is_regular_market_open(now_et) or not is_trading_day_safe(today):
         return
     if _inv_load().get('scanned') != last_completed_trading_date().isoformat():
         return
+
+    def finish(key):                       # محاولة واحدة، وتتحفظ قبل إرسال الأمر
+        done_syms.add(key)
+        with open(INV_ENTRY_FILE, "w", encoding="utf-8") as f:
+            json.dump(sorted(done_syms)[-2000:], f)
+
     cands = []
     for sig in _inv_signals():
         sym = sig['sym']
@@ -15009,13 +15019,22 @@ def _inv_enter_today(done_syms):
         if sym in open_trades or _m2s_has_open(sym):
             _inv_note(sym, key, "فيه صفقة مفتوحة على السهم")
             continue
-        op = _m2s_today_open(sym, today) or _inv_yf_open(sym, today)
+        op = _inv_opens.get(key) or _m2s_today_open(sym, today) or _inv_yf_open(sym, today)
         if op is None:
             _inv_note(sym, key, "سعر الافتتاح غير متاح")
             continue
-        cands.append((op / sig['line'] - 1, sym, key, sig, op))
-    # الأقرب للخط من فوق يدخل الأول، واللي تحت الخط في الآخر
-    for dist, sym, key, sig, op in sorted(cands, key=lambda x: (x[0] < 0, x[0], x[1])):
+        _inv_opens[key] = op
+        if not (op > sig['line'] and abs(op / sig['entry'] - 1) < INV_MAX_GAP):
+            finish(key)
+            _unexec_log(sym, f"خط الإبطال: الافتتاح {op:.2f} لا يحقق الشرط (خط {sig['line']:.2f} | إغلاق {sig['entry']:.2f})")
+            continue
+        px = _get_latest_price(sym)
+        if px is None:
+            _inv_note(sym, key, "السعر الحالي غير متاح")
+            continue
+        cands.append((px / sig['line'] - 1, sym, key, sig, px))
+    # الأقرب للخط من فوق يدخل الأول
+    for dist, sym, key, sig, px in sorted(cands, key=lambda x: (x[0] <= 0, x[0], x[1])):
         if not _method_on('inv'):
             _inv_note(sym, key, "طريقة خط الإبطال مغلقة من زر التحكم")
             continue
@@ -15025,23 +15044,19 @@ def _inv_enter_today(done_syms):
         if _open_total() >= _limit_get('open'):
             _inv_note(sym, key, "وصلت للحد الأقصى للصفقات المفتوحة")
             continue
-        if datetime.now(ET).hour * 60 + datetime.now(ET).minute - (9 * 60 + 30) >= INV_ENTRY_WINDOW_MIN:
-            return
-        gap_ok = op > sig['line'] and abs(op / sig['entry'] - 1) < INV_MAX_GAP
-        if gap_ok:
-            px = _get_latest_price(sym)
-            if px is None or px <= sig['line']:
-                _inv_note(sym, key, "السعر الحالي غير متاح" if px is None else "السعر الحالي تحت أو على الخط")
-                continue                   # نعيد الفحص خلال مهلة الدخول
-        done_syms.add(key)                 # محاولة واحدة فقط، وتتحفظ قبل إرسال الأمر
-        with open(INV_ENTRY_FILE, "w", encoding="utf-8") as f:
-            json.dump(sorted(done_syms)[-2000:], f)
-        if not gap_ok:
-            _unexec_log(sym, f"خط الإبطال: الافتتاح {op:.2f} لا يحقق الشرط (خط {sig['line']:.2f} | إغلاق {sig['entry']:.2f})")
+        if px <= sig['line']:
+            _inv_note(sym, key, "السعر تحت أو على الخط، هيدخل لو رجع فوقه قبل الإغلاق")
             continue
+        if px * (1 - INV_SL_PCT) >= sig['line']:
+            _inv_note(sym, key, "السعر بعيد فوق الخط: ستوب 2% مش هيبقى تحت الخط")
+            continue
+        if mins < INV_ENTRY_START_MIN and px <= _inv_opens[key]:
+            _inv_note(sym, key, "مش طالع بعد أول ربع ساعة، هيتفحص تاني من 5")
+            continue
+        finish(key)
         try:
             with _trade_lock(sym):
-                why = _inv_buy(sig, op, today)
+                why = _inv_buy(sig, px, today)
             if why != "ok":
                 _unexec_log(sym, f"خط الإبطال: {why}")
         except Exception as e:
@@ -15061,7 +15076,7 @@ def start_invalidation_entries():
                 _inv_enter_today(done_syms)
             except Exception as e:
                 print(f"   ⚠️ inv entry: {e}")
-            time.sleep(5)
+            time.sleep(20)
     threading.Thread(target=loop, daemon=True).start()
 
 def start_invalidation_watch():
@@ -15210,7 +15225,8 @@ def _bt_run_symbol(sym, df):
             result, exit_px, k = 'OPEN', c[-1], n - 1
         else:
             entry = o[j]
-            if not (entry > level and abs(entry / c[retest] - 1) < INV_MAX_GAP):
+            if not (entry > level and abs(entry / c[retest] - 1) < INV_MAX_GAP
+                    and entry * (1 - INV_SL_PCT) < level):
                 i = j                             # لم تفتح فوق الخط أو الفجوة كبيرة: لا دخول
                 continue
             result, exit_px, k = _inv_simulate(o, h, l, c, j)
