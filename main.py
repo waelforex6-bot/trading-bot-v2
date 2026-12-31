@@ -1800,7 +1800,8 @@ def _notify_entry(ticker, ticket, entry_price, qty, tp_price,
     send_telegram(
         f"🟢 <b>{_h(MODE_TAG)} شراء</b>  <b>{_h(ticker)}</b> [{_h(sec_lbl)}]\n{_h(ticket)}\nسعر الشراء: {entry_price:.4f}\n"
         f"الكمية: {_fmt_qty(qty)} | المبلغ: ${NOTIONAL_PER_TRADE:.2f}{mode_line}{ai_line}\n"
-        f"⚠️ Hard Stop −{int(HARD_STOP_PCT * 100)}%{meth_line}",
+        + (f"🛑 Stop −{int(INV_SL_PCT * 100)}%" if ticket.startswith('INV-')
+           else f"⚠️ Hard Stop −{int(HARD_STOP_PCT * 100)}%") + meth_line,
         disable_notification=True
     )
 
@@ -14888,7 +14889,6 @@ def _inv_send_page(page=0, edit_msg_id=None):
 INV_TRADE_ENABLED = True
 INV_SL_PCT = 0.02            # ستوب 2%
 INV_TP_PCT = 0.04            # هدف 4%
-INV_TRAIL_PCT = 0.02         # ترلينج بفارق 2% من أعلى سعر
 INV_MAX_GAP = 0.01           # الفجوة عن إغلاق شمعة اللمس أقل من 1%
 INV_EARLY_MIN = 15           # بعد أول ربع ساعة (4:45 القاهرة): دخول مبكر لو السهم طالع عن الافتتاح
 INV_ENTRY_START_MIN = 30     # الدخول يبدأ 10:00 نيويورك (5 بتوقيت القاهرة) ويستمر لحد الإغلاق
@@ -14898,16 +14898,14 @@ def _inv_exit_check(ticker, t, price):
     entry = float(t.get('entry') or 0)
     if entry <= 0 or price <= 0 or t.get('_closing_manual') or not _is_regular_market_open():
         return False
-    if price > float(t.get('trailing_high') or entry):
-        t['trailing_high'] = price
-        t['trailing_active'] = True
-        t['trailing_stop'] = round(price * (1 - INV_TRAIL_PCT), 4)
-        _save_trade_state(ticker)
-    stop = round(max(entry * (1 - INV_SL_PCT), float(t.get('trailing_high') or entry) * (1 - INV_TRAIL_PCT)), 4)
+    # من غير ترلينج: الصفقة تفضل مفتوحة لحد الهدف أو الستوب
+    t['trailing_active'] = False
+    stop = round(entry * (1 - INV_SL_PCT), 4)
+    t['trailing_stop'] = stop
     if price >= round(entry * (1 + INV_TP_PCT), 4):
         label = "🎯 TARGET 4%"
     elif price <= stop:
-        label = "📉 TRAILING 2%" if stop > round(entry * (1 - INV_SL_PCT), 4) else "🛑 STOP 2%"
+        label = "🛑 STOP 2%"
     else:
         return False
     qty = round(t['qty_remaining'], 8)
@@ -15154,22 +15152,17 @@ BT_CSV = _stable_path(f"invalidation_backtest_{MODE_SUFFIX}.csv")
 _bt_lock = threading.Lock()
 
 def _inv_simulate(o, h, l, c, j):
-    """خروج على الشموع اليومية: ستوب 2% وهدف 4% وترلينج 2%. لو الستوب والهدف في نفس الشمعة نحسب الستوب."""
-    entry = peak = o[j]
-    tp = entry * (1 + INV_TP_PCT)
-    stop_at = lambda top: max(entry * (1 - INV_SL_PCT), top * (1 - INV_TRAIL_PCT))
+    """خروج على الشموع اليومية: ستوب 2% أو هدف 4%. لو الاتنين في نفس الشمعة نحسب الستوب."""
+    entry = o[j]
+    tp, stop = entry * (1 + INV_TP_PCT), entry * (1 - INV_SL_PCT)
     done = lambda px, x: ('WIN' if px > entry else 'FAIL', px, x)
     for x in range(j, len(c)):
-        stop = stop_at(peak)
         if x > j and (o[x] <= stop or o[x] >= tp):
             return done(o[x], x)                  # فجوة عند الافتتاح
         if l[x] <= stop:
             return done(stop, x)
         if h[x] >= tp:
             return done(tp, x)
-        peak = max(peak, h[x])
-        if c[x] <= stop_at(peak):                 # قفل تحت الترلينج الجديد
-            return done(stop_at(peak), x)
     return 'OPEN', c[-1], len(c) - 1
 
 def _bt_run_symbol(sym, df):
@@ -15303,7 +15296,7 @@ def _bt_run():
         dist = sorted(r['line_distance_pct'] for r in trades)
         out = [f"🧪 <b>نتيجة باك تست خط الإبطال</b>",
                f"محاولات ≥ {BT_MIN_TRIES} ثم اختراق ثم قمة ثم لمس الخط، والدخول بافتتاح الشمعة التالية فوق الخط (فجوة أقل من 1%)\n"
-               f"ستوب 2% | هدف 4% | ترلينج 2%",
+               f"ستوب 2% | هدف 4%",
                f"الرموز: {len(syms) - failed} من {len(syms)}", ""]
         out += _bt_report(trades)
         if dist:
